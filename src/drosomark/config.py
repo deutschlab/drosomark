@@ -1,0 +1,210 @@
+"""Settings: one YAML file over the packaged defaults.
+
+A project file only needs the keys that differ from `default.yaml`. Unknown keys are refused, so a
+misspelt setting fails loudly instead of being ignored while the default silently applies.
+"""
+from __future__ import annotations
+
+import copy
+import warnings
+from dataclasses import dataclass
+from importlib import resources
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from drosomark.protocol.names import check_annotator_id
+from drosomark.schema import LabelSchema
+from drosomark.stats.bounds import audit_ladder
+
+# Sections whose keys a project may extend freely. Everywhere else, every key must already exist in
+# the defaults.
+_OPEN_SECTIONS: frozenset[str] = frozenset({"assignment.person_of"})
+
+
+def default_config_text() -> str:
+    """The packaged default settings, as text (to copy and edit)."""
+    return resources.files("drosomark").joinpath("default.yaml").read_text(encoding="utf-8")
+
+
+def _merge(base: dict, over: dict, where: str = "") -> dict:
+    out = copy.deepcopy(base)
+    for k, v in over.items():
+        here = f"{where}.{k}" if where else k
+        if k not in base and where not in _OPEN_SECTIONS:
+            raise KeyError(f"unknown setting `{here}`; "
+                           "the known ones are in drosomark's default.yaml")
+        if isinstance(base.get(k), dict):
+            if not isinstance(v, dict):
+                raise ValueError(f"`{here}` must be a mapping of settings, as in default.yaml, "
+                                 f"got {v!r}. Leave it out to keep the defaults.")
+            out[k] = _merge(base[k], v, here)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+@dataclass(frozen=True)
+class Config:
+    """Validated settings. `raw` holds the merged dictionary; `schema` the label classes."""
+
+    raw: dict[str, Any]
+    schema: LabelSchema
+    source: Path | None
+
+    def __getitem__(self, key: str) -> Any:
+        return self.raw[key]
+
+    @property
+    def n_channels(self) -> int | None:
+        return self.raw["channels"]["count"]
+
+
+def _whole(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _number(value: object) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
+def _positive(value: object, where: str) -> float:
+    if not (_number(value) and value > 0):
+        raise ValueError(f"{where} must be a positive number, got {value!r}")
+    return float(value)
+
+
+def _band(value: object, where: str) -> tuple[float, float]:
+    if not (isinstance(value, list) and len(value) == 2 and all(_number(v) for v in value)
+            and 0 < value[0] < value[1]):
+        raise ValueError(f"{where} must be [low, high] in Hz with 0 < low < high, got {value!r}")
+    return float(value[0]), float(value[1])
+
+
+def _validate_display(d: dict[str, Any]) -> None:
+    _band(d["point_band_hz"], "display.point_band_hz")
+    if not (_whole(d["butter_n"]) and d["butter_n"] > 0):
+        raise ValueError(f"display.butter_n must be a positive whole number, got {d['butter_n']!r}")
+    _positive(d["pad_s"], "display.pad_s")
+    ticks = d["axis_ticks_hz"]
+    if ticks is not None and not (isinstance(ticks, list) and ticks
+                                  and all(_number(t) and t > 0 for t in ticks)):
+        raise ValueError("display.axis_ticks_hz must be null (multiples of mains_fundamental_hz) "
+                         f"or a list of positive frequencies, got {ticks!r}")
+    for panel in ("point", "interval"):
+        sp = d["spectrogram"][panel]
+        where = f"display.spectrogram.{panel}"
+        if not isinstance(sp, dict):
+            raise ValueError(f"{where} must be a mapping, got {sp!r}")
+        _positive(sp["window_s"], f"{where}.window_s")
+        f = sp["overlap_frac"]
+        if not (_number(f) and 0 <= f < 1):
+            raise ValueError(f"{where}.overlap_frac must lie in [0, 1), got {f!r}")
+        _band([sp["fmin_hz"], sp["fmax_hz"]], f"{where} [fmin_hz, fmax_hz]")
+
+
+def _validate_assignment(a: dict[str, Any]) -> None:
+    roster = a["annotators"]
+    if not isinstance(roster, list):
+        raise ValueError(f"assignment.annotators must be a list of annotator ids, got {roster!r}")
+    for x in roster:
+        try:
+            check_annotator_id(x)
+        except ValueError as exc:
+            raise ValueError(f"assignment.annotators: {exc}") from None
+        if not isinstance(x, str):
+            raise ValueError(f"assignment.annotators: write each id as text, got {x!r}")
+    if len(set(roster)) != len(roster):
+        raise ValueError(f"assignment.annotators must be unique, got {roster}")
+    cov = a["coverage_annotator"]
+    if cov is not None:
+        try:
+            check_annotator_id(cov)
+        except ValueError as exc:
+            raise ValueError(f"assignment.coverage_annotator: {exc}") from None
+        if roster and cov not in roster:
+            raise ValueError(f"assignment.coverage_annotator {cov!r} is not in "
+                             f"assignment.annotators {roster}")
+    rule = a["rule"]
+    if rule != "all":
+        if not (isinstance(rule, str) and rule.startswith("prefix:") and rule[7:].isdigit()
+                and int(rule[7:]) > 0):
+            raise ValueError("assignment.rule must be 'all' or 'prefix:N' with N > 0, "
+                             f"got {rule!r}")
+        if not cov:
+            raise ValueError("assignment.rule 'prefix:N' needs assignment.coverage_annotator: "
+                             "the one annotator who gets the whole queue")
+    person_of = a["person_of"]
+    if not isinstance(person_of, dict):
+        raise ValueError("assignment.person_of must map annotator ids to people, got "
+                         f"{person_of!r}")
+    for k, v in person_of.items():
+        try:
+            check_annotator_id(k)
+        except ValueError as exc:
+            raise ValueError(f"assignment.person_of: {exc}") from None
+        if roster and k not in roster:
+            raise ValueError(f"assignment.person_of names {k!r}, which is not in "
+                             f"assignment.annotators {roster}")
+        if not (isinstance(v, str) and v.strip()):
+            raise ValueError(f"assignment.person_of[{k!r}] must name a person, got {v!r}")
+
+
+def _validate_audit(a: dict[str, Any]) -> None:
+    for k in ("conf", "tolerance"):
+        if not (_number(a[k]) and 0 < a[k] < 1):
+            raise ValueError("audit.conf and audit.tolerance must lie strictly between 0 and 1, "
+                             f"got audit.{k} = {a[k]!r}")
+    for k in ("min_audited", "n_boot"):
+        if not (_whole(a[k]) and a[k] > 0):
+            raise ValueError(f"audit.{k} must be a positive whole number, got {a[k]!r}")
+    for k in ("seed", "review_seed"):
+        if not (_whole(a[k]) and a[k] >= 0):
+            raise ValueError(f"audit.{k} must be a whole number >= 0, got {a[k]!r}")
+    if not (isinstance(a["blind_columns"], list)
+            and all(isinstance(c, str) and c for c in a["blind_columns"])):
+        raise ValueError("audit.blind_columns must be a list of column names")
+    for k in ("group_column", "cluster_column"):
+        if a[k] is not None and not (isinstance(a[k], str) and a[k]):
+            raise ValueError(f"audit.{k} must be a column name or null, got {a[k]!r}")
+    need = audit_ladder(float(a["tolerance"]), float(a["conf"]), max_k=0)[0]
+    if a["min_audited"] < need:
+        warnings.warn(f"audit.min_audited is {a['min_audited']}, but even a flawless audit needs "
+                      f"{need} clips for the bound at conf {a['conf']} to fall below tolerance "
+                      f"{a['tolerance']}, so no group can pass before {need}. Set min_audited to "
+                      f"at least {need}.", UserWarning, stacklevel=3)
+
+
+def _validate(raw: dict[str, Any]) -> None:
+    ch = raw["channels"]
+    n = ch["count"]
+    if n is not None and not (_whole(n) and n >= 1):
+        raise ValueError(f"channels.count must be a positive whole number or null, got {n!r}")
+    names = ch["names"]
+    if names is not None:
+        if not isinstance(names, list) or not all(isinstance(s, str) and s for s in names):
+            raise ValueError("channels.names must be a list of non-empty strings or null")
+        if len(set(names)) != len(names):
+            raise ValueError(f"channels.names must be unique, got {names}")
+        if n is not None and len(names) != n:
+            raise ValueError(f"channels.names has {len(names)} names for {n} channels")
+    _positive(raw["mains_fundamental_hz"], "mains_fundamental_hz")
+    _positive(raw["marking"]["duplicate_warn_ms"], "marking.duplicate_warn_ms")
+    _validate_display(raw["display"])
+    _validate_assignment(raw["assignment"])
+    _validate_audit(raw["audit"])
+
+
+def load_config(path: str | Path | None = None) -> Config:
+    """Load the defaults, overlay `path` if given, and validate."""
+    raw = yaml.safe_load(default_config_text())
+    source = None
+    if path is not None:
+        source = Path(path)
+        over = yaml.safe_load(source.read_text(encoding="utf-8")) or {}
+        if not isinstance(over, dict):
+            raise ValueError(f"{source} must hold a mapping of settings at the top level")
+        raw = _merge(raw, over)
+    _validate(raw)
+    return Config(raw=raw, schema=LabelSchema.from_config(raw["classes"]), source=source)

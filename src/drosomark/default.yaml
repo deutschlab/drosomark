@@ -1,0 +1,84 @@
+# drosomark default settings. Copy this file, change what differs for your rig, and pass it with
+# --config. Every value here was a constant in the tools this package grew from; the defaults reproduce
+# them for a nine-microphone, 10 kHz Drosophila courtship-song rig.
+
+# What can be marked. A point is one sample (a pulse); an interval has a start and a stop (a sine bout).
+# `span_s` is the fixed view width while marking that class.
+classes:
+  - {name: pulse, kind: point,    hotkey: P, span_s: 0.03125, colour: "#d62728"}
+  - {name: sine,  kind: interval, hotkey: S, span_s: 0.125,   colour: "#2ca02c"}
+
+channels:
+  count: null          # null: read from each clip. A number: refuse clips with any other count.
+  names: null          # null: "mic 0", "mic 1", ... A list: one name per channel.
+
+mains_fundamental_hz: 50.0   # spectrogram ticks and the review app's mains guide lines use its multiples
+
+marking:
+  spans_s: [20.0, 1.0, 0.5, 0.25, 0.125, 0.03125]   # the view widths offered for moving around
+  duplicate_warn_ms: 5.0     # two point marks closer than this are flagged as one event marked twice
+  context_strip_s: 1.0       # the strip above the view while marking points
+  interval_context_strip_s: 3.0   # the strip while marking intervals
+  audio_context_s: 1.0
+  audio_ref_percentile: 99.95
+  view_y_percentile: 99.9
+  view_max_raw_samples: 2400
+
+survey:
+  columns: 1200
+  clip_sigma: 10.0
+  band_passed: true
+
+# Display settings are in seconds and Hz, so they mean the same at any sample rate; each clip's
+# own rate turns them into samples. At 10 kHz they give 256/224 and 800/700 sample spectrogram
+# windows and 2000 samples of filter padding.
+display:
+  point_band_hz: [100.0, 600.0]   # band-pass for the point-marking trace and the survey
+  butter_n: 2                     # Butterworth order of that band-pass (run forward and back)
+  pad_s: 0.2                      # padding at each clip end while filtering
+  axis_ticks_hz: null             # null: multiples of mains_fundamental_hz up to each panel's top
+  spectrogram:
+    point:    {window_s: 0.0256, overlap_frac: 0.875, fmin_hz: 50.0, fmax_hz: 600.0}
+    interval: {window_s: 0.08,   overlap_frac: 0.875, fmin_hz: 30.0, fmax_hz: 270.0}
+    colour_span_db: 35.0
+    floor_below_median_db: 10.0
+  chart_width_px: 850
+  survey_height_px: 270
+  context_strip_height_px: 110
+
+# The written marking rules. Every sign-off records the version line and the file's sha256.
+convention:
+  path: null                                   # null: sign-offs carry no convention stamp
+  version_pattern: "CONVENTION VERSION:\\s*`([^`]+)`"
+
+# Who marks what. `annotators` lists every id allowed to sign off; a sign-off needs it, so a
+# misspelt id is refused rather than counted as a new person. `person_of` maps an id that is one
+# pass of a person (say `a1_pass2`) to that person, so their two passes do not count as two people.
+# `all`: every annotator gets the whole queue. `prefix:N`: one coverage annotator gets the whole
+# queue, everyone else its first N rows (a prefix, so the overlap is not chosen).
+assignment:
+  annotators: []
+  person_of: {}
+  rule: all
+  coverage_annotator: null
+
+# Proposal review and its spot-check.
+review:
+  min_decision_gap_s: 1.0
+  spectrogram_ceiling_hz: 1000.0
+  interval_panel_hz: [90.0, 260.0]
+  colour_span_db: 35.0
+  crest_context_s: 0.5
+  crest_point_min: 6.0
+  crest_interval_max: 3.0
+
+audit:
+  conf: 0.99          # one-sided confidence of the upper bound on the error rate
+  tolerance: 0.05     # an accepted set is clean enough only if that bound is below this
+  min_audited: 90     # per group, before the bound may be used to call a set clean
+  n_boot: 5000        # cluster bootstrap resamples
+  seed: 0             # orders the spot-check
+  review_seed: 42     # orders the review pile and the blinded on-screen keys
+  group_column: null  # the column audited separately (e.g. genotype); null: one group
+  cluster_column: null   # the column resampled as a block in the bootstrap; null: each clip
+  blind_columns: []   # columns never shown to the reviewer
