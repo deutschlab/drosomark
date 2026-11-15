@@ -1,7 +1,7 @@
 """Label classes: what an annotator can mark.
 
-A class is either a POINT (one sample, such as a pulse) or an INTERVAL (a start and a stop, such as
-a sine bout). The tools never assume which classes exist; they read them from the configuration.
+A class is a point (one sample, such as a pulse) or an interval (a start and a stop, such as a
+sine bout). The classes come from the configuration.
 """
 from __future__ import annotations
 

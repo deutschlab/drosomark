@@ -1,10 +1,7 @@
 """The rule for names that become file names: clip keys and annotator ids.
 
-A clip key names its annotation file and its notes line; an annotator id names a ledger row, a
-folder and a returned zip. Both are therefore held to one rule that every common filesystem accepts:
-ASCII letters, digits, `.`, `_` and `-`, not starting or ending with a dot, and not a name Windows
-reserves for a device (`CON`, `NUL`, `COM1`, ...). That excludes whitespace, path separators and the
-characters Windows refuses in a file name (`: * ? " < > |`).
+Allowed: ASCII letters, digits, `.`, `_` and `-`, not starting or ending with a dot, and not a
+Windows device name (`CON`, `NUL`, `COM1`, ...). Every common filesystem accepts such a name.
 """
 from __future__ import annotations
 

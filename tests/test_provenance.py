@@ -178,7 +178,7 @@ def test_a_copy_tracked_by_a_repository_stamps_that_repositorys_commit(tmp_path,
 
 @pytest.mark.skipif(not HAS_GIT, reason="git is not installed")
 def test_an_untracked_copy_inside_another_repository_is_unknown_not_that_repositorys(tmp_path):
-    """An install inside someone else's checkout must not borrow that checkout's commit."""
+    """An untracked copy inside another checkout reports commit `unknown` and dirty None."""
     repo = tmp_path / "other"
     (repo / "venv").mkdir(parents=True)
     git(repo, "init", "-q")

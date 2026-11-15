@@ -37,7 +37,7 @@ def test_the_stamp_is_the_declared_version_and_the_sha256_of_the_bytes(tmp_path)
 
 
 def test_crlf_is_refused_and_the_same_text_with_lf_is_not(tmp_path):
-    """The two files read the same, and hash differently: that is why CRLF is refused."""
+    """CRLF is refused and the same text with LF accepted, though both read alike."""
     lf = conv(tmp_path, BODY, "lf.md")
     crlf = conv(tmp_path, BODY.replace("\n", "\r\n"), "crlf.md")
     assert lf.read_text().splitlines() == crlf.read_text().splitlines()
@@ -61,7 +61,7 @@ def test_a_missing_file_is_refused(tmp_path):
 
 @pytest.mark.parametrize("version", ["  ", "\t"])
 def test_a_blank_version_is_refused(tmp_path, version):
-    """A blank version strips to "", which an empty claimed version would match."""
+    """A version of only whitespace is refused."""
     with pytest.raises(ConventionError, match="or a blank one"):
         check_convention(conv(tmp_path, f"CONVENTION VERSION: `{version}`.\n"))
 

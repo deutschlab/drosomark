@@ -1,9 +1,8 @@
-"""NumPy `.npy` clips. The array holds no sample rate, so it comes from the reader or a sidecar.
+"""NumPy `.npy` clips, whose sample rate comes from the reader or a JSON sidecar.
 
-The sidecar is a JSON file beside the clip with the same stem, `clip.npy` -> `clip.json`, holding
-`{"samplerate": 10000}` (the key is configurable). A rate given to the reader is used for every
-clip. When both exist they must agree; when neither does the clip is refused, because a guessed
-rate would put every mark at the wrong time.
+The sidecar shares the clip's stem (`clip.npy` -> `clip.json`) and holds `{"samplerate": 10000}`
+(the key is configurable). When the reader's `fs` and the sidecar both exist they must agree;
+when neither does the clip is refused.
 """
 from __future__ import annotations
 

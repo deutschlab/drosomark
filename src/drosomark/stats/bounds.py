@@ -1,27 +1,9 @@
 """Exact one-sided bounds on an audited error rate, and the audit sizes they imply.
 
-An audit draws accepted clips at random and records whether each one is wrong. The rate of wrong
-clips is bounded with the exact (Clopper-Pearson) one-sided upper limit, and a group of labels is
-called clean when that limit falls below a pre-registered tolerance once the group has reached a
-pre-registered number of audited clips.
-
-What the confidence level buys. Read once, at one fixed audit size, the limit lies above the true
-rate with probability at least `conf`. The spot-check reads it again after every audited clip and
-stops at the first pass, and every extra look is another chance to pass a set that is not clean.
-The default `conf = 0.99` is chosen for that use: with the bound re-checked after every clip from
-90 to 800, a group whose true error rate equals the 5% tolerance is called clean with probability
-0.054, summed exactly over every sequence of right and wrong clips. So the guarantee is a
-false-clean rate near 5% under repeated looks, not 99% coverage.
-
-Many groups. Each group (for example a genotype or a recording condition) is audited and called
-separately, because a pooled bound can pass while one group's labels are dirtier. Requiring every
-group to pass is an intersection-union test: the whole set is called clean only when each group
-is, and that needs no correction for the number of groups. Calling one group clean on its own is
-one of G tests, and the chance that some group passes by luck grows with G.
-
-The exact limit is the one to use with a size chosen from :func:`audit_ladder`: a Wilson limit at
-z = 1.96 is a 97.5% one-sided limit and reads 6.1% at 0 wrong of 59, so a flawless audit of the 95%
-size would never pass a 5% tolerance.
+A group is clean when its exact (Clopper-Pearson) upper limit falls below the tolerance once it
+reaches its pre-registered audit size. With the bound re-checked after every clip, the default
+conf 0.99 gives a false-clean rate of about 5%, not 99% coverage. Requiring every group to pass
+needs no correction for their number; calling one group clean alone is one of G tests.
 """
 from __future__ import annotations
 
@@ -55,15 +37,11 @@ def _check_open_unit(name: str, value: float) -> float:
 
 
 def clopper_pearson_upper(k: int, n: int, conf: float) -> float:
-    """Exact one-sided upper confidence limit for a binomial rate ``k / n`` at level ``conf``.
+    """Exact one-sided upper limit for a binomial rate ``k / n`` at level ``conf``.
 
-    The limit is the rate ``p`` at which observing ``k`` or fewer events in ``n`` trials has
-    probability ``1 - conf``, which is ``beta.ppf(conf, k + 1, n - k)``. At ``k = 0`` it equals
-    ``1 - (1 - conf) ** (1 / n)``. With no trials (``n = 0``) or every trial an event (``k = n``)
-    nothing bounds the rate below 1, and the limit is 1.0.
-
-    ``k`` and ``n`` are whole numbers with ``0 <= k <= n``; anything else raises ``ValueError``
-    (a float such as ``3.0`` raises ``TypeError``). ``conf`` lies in (0, 1).
+    Returns ``beta.ppf(conf, k + 1, n - k)``, or 1.0 when ``n = 0`` or ``k = n``. ``k`` and ``n``
+    must be whole with ``0 <= k <= n`` (else ValueError; a float raises TypeError), and ``conf``
+    must lie in (0, 1).
     """
     k, n = operator.index(k), operator.index(n)
     conf = _check_open_unit("conf", conf)
@@ -79,12 +57,9 @@ def audit_ladder(
 ) -> list[int]:
     """Smallest audit sizes whose exact bound falls below ``tol`` with 0, 1, ... ``max_k`` events.
 
-    Element ``k`` of the result is the smallest ``n`` with ``clopper_pearson_upper(k, n, conf) <
-    tol``. At ``tol = 0.05`` and ``conf = 0.95`` the ladder is ``[59, 93, 124]``. The first rung is
-    the pre-registered audit size; the later rungs show how many more clips each wrong one costs.
-
-    The bound falls monotonically in ``n``, so each rung is found by bisection. ``max_n`` is a
-    backstop: a setting that needs a larger audit raises ``ValueError`` instead of searching on.
+    At ``tol = 0.05`` and ``conf = 0.95`` the ladder is ``[59, 93, 124]``. The first rung is the
+    audit size; later rungs show what each wrong clip costs. Raises ValueError when a rung needs
+    more than ``max_n``.
     """
     tol = _check_open_unit("tol", tol)
     conf = _check_open_unit("conf", conf)
@@ -112,10 +87,8 @@ def audit_ladder(
 class GroupBound:
     """One group's audit result.
 
-    ``reached_min`` says whether ``n_audited`` reached the pre-registered size, and ``clean``
-    whether the exact upper bound lies below the tolerance. ``passed`` needs both: a bound read
-    before the audit reaches its size is a sequential peek, and its real coverage is below
-    ``conf``.
+    ``passed`` needs both ``reached_min`` (the audit reached its size) and ``clean`` (the bound is
+    below the tolerance). A bound read before the audit reaches its size covers less than ``conf``.
     """
 
     n_audited: int
@@ -138,16 +111,11 @@ def group_bounds(
     tol: float,
     min_audited: int,
 ) -> dict[Hashable, GroupBound]:
-    """Exact bound and verdict for each group of an audit.
+    """Exact bound and verdict for each group, in the order of ``audited``.
 
-    ``audited`` maps every group to its number of audited clips, and lists the groups: include a
-    group with nothing audited yet (count 0), so it reads as short rather than going missing.
-    ``flagged`` maps groups to their number of clips found wrong; a group absent from it has 0.
-    A flagged count for a group not in ``audited``, or above that group's audited count, raises
-    ``ValueError``.
-
-    The result keeps the order of ``audited``. See the module notes for what ``conf`` buys when
-    the bound is re-checked after every clip, and for calling one group clean on its own.
+    ``audited`` maps every group to its audited count; list a group with 0 so it reads as short.
+    ``flagged`` maps groups to their wrong count, 0 when absent. A flagged group missing from
+    ``audited``, or above its audited count, raises ValueError.
     """
     conf = _check_open_unit("conf", conf)
     tol = _check_open_unit("tol", tol)
@@ -186,7 +154,8 @@ def group_bounds_from_config(
     flagged: Mapping[Hashable, int],
 ) -> dict[Hashable, GroupBound]:
     """`group_bounds` at the configured ``audit.conf``, ``audit.tolerance`` and
-    ``audit.min_audited``, so the verdict uses the settings that were pre-registered."""
+    ``audit.min_audited``.
+    """
     a = cfg["audit"]
     return group_bounds(audited, flagged, conf=float(a["conf"]), tol=float(a["tolerance"]),
                         min_audited=a["min_audited"])

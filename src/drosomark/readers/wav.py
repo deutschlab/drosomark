@@ -1,9 +1,8 @@
 """WAV clips, through `scipy.io.wavfile`.
 
-Integer samples are scaled to full scale = 1.0: a signed type divides by 2**(bits - 1), so int16
-32767 reads as 32767 / 32768, and an unsigned type (8-bit WAV) is first centred on its midpoint.
-Floating-point samples are kept as stored. scipy reads 24-bit files into the top bytes of int32, so
-they scale correctly as int32.
+Integer samples are scaled to full scale 1.0: signed types divide by 2**(bits - 1), and unsigned
+(8-bit) types are first centred on their midpoint. Float samples are kept as stored. 24-bit files
+arrive as int32 and scale as int32.
 """
 from __future__ import annotations
 

@@ -41,7 +41,7 @@ def test_replicates_match_the_reference_draws():
 
 
 def test_every_block_is_one_whole_cluster():
-    """Cluster A owns rows 0-2, B rows 3-4, C row 5; a block is exactly one of those row sets."""
+    """Every block is exactly the row set of one cluster."""
     blocks = {"A": {0, 1, 2}, "B": {3, 4}, "C": {5}}
     ids = np.array(["A", "A", "A", "B", "B", "C"])
     out = cluster_block_bootstrap_indices(ids, n_boot=200, rng=np.random.default_rng(0))
@@ -56,7 +56,7 @@ def test_every_block_is_one_whole_cluster():
 
 
 def test_members_of_interleaved_clusters_stay_together():
-    """Rows of a cluster need not be adjacent; a block still holds all of them and nothing else."""
+    """A block holds all the rows of a cluster even when they are not adjacent."""
     rng = np.random.default_rng(3)
     ids = rng.integers(0, 7, size=60)
     members = {c: set(np.flatnonzero(ids == c).tolist()) for c in np.unique(ids)}
@@ -162,8 +162,7 @@ def test_the_cluster_bound_matches_the_reference_values():
 
 
 def test_clustered_flags_widen_the_bound_the_exact_bound_cannot_see():
-    """The same 10 of 100 flags: concentrated in one cluster the bootstrap bound is wider than the
-    exact bound, spread one per cluster it is narrower. The exact bound is one number for both."""
+    """Flags in one cluster give a quantile above the exact bound; one per cluster, below it."""
     hi_clustered = cluster_bootstrap_quantile(CLUSTERED, CLUSTERS, 2000, seed=0, conf=0.95)
     hi_spread = cluster_bootstrap_quantile(SPREAD, CLUSTERS, 2000, seed=0, conf=0.95)
     assert hi_clustered > clopper_pearson_upper(10, 100, 0.95) > hi_spread
@@ -226,7 +225,7 @@ def test_numpy_and_python_numbers_are_one_type_of_label():
 
 
 def test_each_clip_its_own_cluster_is_an_iid_bootstrap():
-    """With one row per cluster the replicates are plain resamples of rows with replacement."""
+    """With one row per cluster the replicates are plain row resamples with replacement."""
     rng_a, rng_b = np.random.default_rng(3), np.random.default_rng(3)
     reps = cluster_block_bootstrap_indices(np.arange(20), 4, rng_a)
     for rep in reps:

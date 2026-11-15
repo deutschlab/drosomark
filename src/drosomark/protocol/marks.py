@@ -1,23 +1,9 @@
 """One clip's marks: hold them, edit them one action at a time, and read and write their file.
 
-A mark is a person's judgement on the signal, so nothing here reads the audio to decide where a mark
-goes. A click becomes the sample under the cursor, and that is all.
-
-Marks are held on the SAMPLE GRID, never in seconds: a point is `(sample, channel)` and an interval
-is `(start_sample, stop_sample, channel)`. Seconds appear only in the file, as `sample / fs`, so a
-mark cannot drift through repeated float round trips.
-
-The file is `name,start_seconds,stop_seconds,channel`, one row per mark. A point is written with
-start == stop. `channel` is the channel the mark was placed on, always 0 .. n_channels - 1.
-
-Two readers, for two jobs:
-
-* `read_marks` resumes a clip in the marking tool. It accepts only a file this tool could have
-  written and refuses anything else, because adopting it would put someone else's (or a machine's)
-  marks under this annotator's name, and repairing it on load would be an edit nobody made.
-* `read_annotation` reads a file for scoring. It also accepts files written by other annotation
-  software (no `channel` column; placeholder rows for classes left unmarked), and still refuses any
-  row that would be silently misread.
+Marks are held in samples: a point is `(sample, channel)`, an interval `(start, stop, channel)`.
+The file is `name,start_seconds,stop_seconds,channel`, times as `sample / fs`, a point written
+with start == stop. `read_marks` resumes a clip and refuses any file this tool could not have
+written; `read_annotation` reads for scoring and also accepts other tools' files.
 """
 from __future__ import annotations
 
@@ -34,18 +20,15 @@ from drosomark.schema import LabelClass, LabelSchema
 
 COLUMNS = ["name", "start_seconds", "stop_seconds", "channel"]
 ANNOTATION_SUFFIX = "_annotations.csv"
-# How far, in samples, a time read from the file may sit from the sample grid and still be that
-# sample. This absorbs the float error of writing n / fs and reading it back, which grows with n
-# (about 1e-9 samples for a 30-minute clip at 10 kHz, a few 1e-6 after a day at 250 kHz), so the
-# tolerance is the larger of a floor and a few float steps at n. It is not a tolerance on where a
-# person clicked.
+# Round-trip tolerance for n / fs read back as a sample: the larger of a floor and a few float
+# steps at n, since the float error grows with n.
 GRID_TOL_SAMPLES = 1e-6
 GRID_TOL_ULPS = 8
 
 Point = tuple[int, int]
 Interval = tuple[int, int, int]
-# An edit is (class name, old, new). `old` is None for an add, `new` is None for a delete, and both
-# are set for a change. ONE edit per user action, so one Undo reverses exactly one action.
+# An edit is (class name, old, new): `old` is None for an add, `new` None for a delete.
+# One edit per user action, so one Undo reverses one action.
 Edit = tuple[str, object, object]
 
 
@@ -155,8 +138,9 @@ class Marks:
     # ------------------------------------------------------------------ points
 
     def add_point(self, name: str, sample: object, channel: object) -> None:
-        """Add one point mark. A second mark of the same class on the SAME sample is refused,
-        whatever the channel: it is one event marked twice, and a scorer would count two."""
+        """Add one point mark. A second mark of the class on the same sample, on any channel, is
+        refused.
+        """
         self._kind(name, "point")
         n = self._sample(sample, f"{name} mark")
         ch = self._channel(channel)
@@ -175,8 +159,9 @@ class Marks:
     # ------------------------------------------------------------------ intervals
 
     def add_interval(self, name: str, start: object, stop: object, channel: object) -> None:
-        """Add one interval, edges in samples. Refused: stop not after start, and the same
-        start and stop twice in one class (one interval counted twice)."""
+        """Add one interval, edges in samples. Refused: stop not after start, or a repeat of an
+        existing start and stop.
+        """
         self._kind(name, "interval")
         a = self._sample(start, f"{name} edge")
         b = self._sample(stop, f"{name} edge")
@@ -205,8 +190,7 @@ class Marks:
         return close_pairs([p[0] for p in self.points[name]], self.fs, tol_ms)
 
     def overlapping_intervals(self, name: str) -> list[tuple[int, int]]:
-        """Every index pair of `name` intervals that overlap or touch. All pairs, not neighbours:
-        [1, 5], [2, 3] and [4, 6] overlap twice through the first."""
+        """Every index pair of `name` intervals that overlap or touch, not only neighbours."""
         self._kind(name, "interval")
         s = self.intervals[name]
         return [(i, j) for i in range(len(s)) for j in range(i + 1, len(s)) if s[j][0] <= s[i][1]]
@@ -242,9 +226,7 @@ class Marks:
 def close_pairs(samples: list[int], fs: int, tol_ms: float) -> list[tuple[int, int]]:
     """Index pairs of neighbours in the sorted `samples` closer than `tol_ms` at rate `fs`.
 
-    Counted in whole samples, so the marking tool's warning and the sign-off's refusal agree at
-    exactly the threshold: at 44.1 kHz, 5 ms is 220.5 samples, so 220 apart is a pair and 221 is
-    not.
+    Counted in whole samples, so the marking warning and the sign-off refusal agree.
     """
     tol = float(tol_ms) / 1000.0 * fs
     s = [int(x) for x in samples]
@@ -256,8 +238,7 @@ def close_pairs(samples: list[int], fs: int, tol_ms: float) -> list[tuple[int, i
 # ---------------------------------------------------------------------- edits
 
 def apply_edit(marks: Marks, edit: Edit) -> None:
-    """Apply one edit, all or nothing: if the new mark is refused, the old one is put back, so the
-    screen can never lose a mark that the file still holds."""
+    """Apply one edit, all or nothing: if the new mark is refused, the old one is restored."""
     kind, old, new = edit
     if kind not in marks.schema.names:
         raise ValueError(f"unknown edit kind {kind!r}; this project marks "
@@ -297,10 +278,8 @@ def invert_edit(edit: Edit) -> Edit:
 
 def annotation_path(annotator_dir: str | Path, clip_key: str,
                     suffix: str = ANNOTATION_SUFFIX) -> Path:
-    """The marks file for one clip: `<annotator_dir>/<clip_key><suffix>`.
-
-    The key is held to `check_clip_key`, so a file can never land outside the annotator's folder or
-    carry a name some filesystem refuses.
+    """The marks file for one clip, `<annotator_dir>/<clip_key><suffix>`, with the key held to
+    `check_clip_key`.
     """
     return Path(annotator_dir) / f"{check_clip_key(clip_key)}{suffix}"
 
@@ -318,11 +297,8 @@ def write_marks(marks: Marks, path: str | Path,
                 expected_fingerprint: str | None | object = _UNCHECKED) -> str:
     """Write one clip's marks atomically and return the new file's fingerprint.
 
-    The header is always written, so a clip with no marks is a header-only file. Given
-    `expected_fingerprint` (the fingerprint when the screen read the file, None for no file), the
-    write is refused with `StaleFileError` when the file has changed since, so a second tab or a
-    synced copy is never silently overwritten. A failed write leaves no temporary file behind: it
-    would travel back with the annotator's folder.
+    The header is always written. Given `expected_fingerprint` (None for no file), raises
+    StaleFileError when the file changed since it was read.
     """
     path = Path(path)
     if expected_fingerprint is not _UNCHECKED and fingerprint(path) != expected_fingerprint:
@@ -335,9 +311,8 @@ def commit_edit(marks: Marks, edit: Edit, path: str | Path,
                 expected_fingerprint: str | None) -> str:
     """Apply one edit and write it, all or nothing; return the new fingerprint.
 
-    Refused before anything changes when the file changed since it was read (`StaleFileError`) or
-    the edit is refused (`ValueError`). When the write itself fails (`OSError`), the edit is undone
-    in memory before the error is raised, so the marks held always match the file.
+    Raises StaleFileError or ValueError before any change, and undoes the edit in memory when the
+    write fails.
     """
     path = Path(path)
     if fingerprint(path) != expected_fingerprint:
@@ -361,14 +336,11 @@ def _read_csv(path: Path) -> pd.DataFrame:
 
 def read_marks(path: str | Path, fs: int, schema: LabelSchema, n_channels: int,
                n_samples: int | None = None) -> Marks:
-    """Resume a clip from its file. A missing file or a header-only file gives no marks.
+    """Resume a clip from its file; a missing or header-only file gives no marks.
 
-    A row this tool did not write is refused rather than adopted: a missing column, a row with no
-    start time (a placeholder), a channel that is not a whole number from 0 to n_channels - 1 (a
-    negative one is the signature of a machine-seeded row), a name the schema does not hold, a time
-    off the sample grid, a point whose stop differs from its start, an interval whose stop is not
-    after its start, a repeated mark, a mark before the first sample, or (given `n_samples`) a
-    mark past the clip's end.
+    Refused: a missing column, a placeholder row, a channel that is negative, not whole or out of
+    range, an unknown name, a time off the sample grid, a point with stop != start, an interval with
+    stop <= start, a repeated mark, and a mark outside the clip (the end checked given `n_samples`).
     """
     path = Path(path)
     marks = Marks(fs=fs, schema=schema, n_channels=n_channels)
@@ -421,17 +393,10 @@ def read_annotation(path: str | Path, schema: LabelSchema,
                     n_channels: int | None = None) -> pd.DataFrame:
     """An annotation file for scoring, its names checked against `schema`.
 
-    Accepted beyond what `read_marks` accepts: no `channel` column, and placeholder rows (no start
-    time and no real channel) that some annotation software writes for a class left unmarked.
-    Placeholders are dropped, never kept, so a class nobody marked is not reported as marked; their
-    count is in `.attrs["n_placeholder_rows"]`. Without a `channel` column a placeholder and a mark
-    whose time did not save are the same row, so such a row is refused rather than guessed at.
-
-    Refused, naming the file and the CSV line: an empty file; a missing start or stop column; a
-    channel below 0 (a machine-seeded row); a channel that is not a whole number, or (given
-    `n_channels`) not below it; a missing `name` column or a name the schema does not hold, which a
-    filter on the known names would silently skip; a non-finite start; a stop that is missing or
-    before its start; and a point whose stop differs from its start.
+    Also accepts files with no `channel` column, and drops placeholder rows (no start, no real
+    channel), counting them in `.attrs["n_placeholder_rows"]`. Refused, naming the row: an empty
+    file, a missing column, a negative, non-whole or (given `n_channels`) out-of-range channel, an
+    unknown name, a missing start, a missing or early stop, and a point with stop != start.
     """
     path = Path(path)
     if n_channels is not None:

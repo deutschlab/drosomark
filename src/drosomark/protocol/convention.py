@@ -1,20 +1,8 @@
 """The written marking rules a sign-off is made under: its version line and its sha256.
 
-A project may keep its marking rules in one text file (the convention). Every sign-off then records
-two things about it: the version the file declares, which is what a person reads, and the sha256 of
-its bytes, which is what pins the text. A later edit can change the version line; it cannot change
-what a recorded hash refers to.
-
-The version is found by a regular expression with one capture group, set in the configuration as
-`convention.version_pattern`. The default matches a line such as ``CONVENTION VERSION: `v3` ``.
-
-Windows line endings (CRLF) are refused. Git for Windows checks text files out with CRLF unless
-told otherwise, which leaves the file identical to read but changes its bytes, so every sign-off
-made from that copy would record a hash that matches no file of record.
-
-When no convention is configured (`convention.path: null`), sign-offs carry empty stamps: an empty
-version and an empty sha256. That states plainly that no written rules were recorded, rather than
-inventing a placeholder that could be mistaken for a real hash.
+The version is the one capture group of `convention.version_pattern` (by default a line such as
+``CONVENTION VERSION: `v3` ``), and the sha256 pins the bytes. CRLF files are refused, since a
+CRLF checkout changes the hash. With `convention.path: null` both stamps are empty strings.
 """
 from __future__ import annotations
 
@@ -73,9 +61,8 @@ def version_of(path: str | Path, pattern: str = DEFAULT_VERSION_PATTERN) -> str 
 def check_convention(path: str | Path, pattern: str = DEFAULT_VERSION_PATTERN) -> ConventionStamp:
     """The stamp for the convention at `path`, or ConventionError saying why it cannot be used.
 
-    Refused: a missing file, a file with Windows line endings anywhere in it, a file that is not
-    UTF-8, and a file that declares no version or a blank one (a blank version would match an
-    empty claimed version and record a pass under no stated rules).
+    Refused: a missing file, CRLF line endings, text that is not UTF-8, and a missing or blank
+    version.
     """
     path = Path(path)
     if not path.is_file():

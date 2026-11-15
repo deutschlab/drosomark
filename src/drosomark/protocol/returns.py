@@ -1,10 +1,8 @@
 """Package what an annotator sends back into one zip.
 
-The zip holds every file of the annotator's own folder, as `annotations/<annotator>/...`, and their
-own rows of the sign-off ledger as `reviewed_<annotator>.csv`. Every annotator's ledger has the
-same file name, so it travels renamed and whoever collects the returns can merge them without one
-replacing another. Only this annotator's rows travel: when two ids share one ledger (one person's
-two passes, say), shipping the whole ledger under each would put every row in the merge twice.
+The zip holds the annotator's folder as `annotations/<annotator>/...` and only their own ledger
+rows as `reviewed_<annotator>.csv`, so returns merge without one replacing another and without
+shared rows appearing twice.
 """
 from __future__ import annotations
 
@@ -24,16 +22,11 @@ _STAMP = re.compile(r"^[A-Za-z0-9_+-][A-Za-z0-9_.+-]*$")
 
 def package_return(annotator_dir: str | Path, ledger: str | Path, out_dir: str | Path,
                    annotator: str, stamp: str) -> tuple[Path, list[str]]:
-    """Write `<out_dir>/return_<annotator>_<stamp>.zip` and return it with its member names.
+    """Write `<out_dir>/return_<annotator>_<stamp>.zip`; return its path and member names.
 
-    Members, in order: the files under `annotator_dir` (recursively, sorted, with `/` separators)
-    as `annotations/<annotator>/<relative path>`, then this annotator's ledger rows
-    (`own_ledger_rows`) as `reviewed_<annotator>.csv`. The ledger member is left out when the
-    ledger does not exist or holds no row of theirs (nothing signed off yet). Nothing else is read.
-
-    Refused: an empty folder, an output folder inside the annotator's folder (the zip would pack
-    itself into the next return), and a stamp that cannot be part of a file name. The zip is
-    written to a temporary name and renamed, so an interrupted write leaves no partial archive.
+    Members are the files under `annotator_dir`, sorted, then `reviewed_<annotator>.csv` when the
+    ledger holds any of their rows. Refused: a missing or empty folder, an output folder inside it,
+    and a stamp unfit for a file name. The zip is written atomically.
     """
     annotator = check_annotator_id(annotator)
     if not _STAMP.match(str(stamp)):

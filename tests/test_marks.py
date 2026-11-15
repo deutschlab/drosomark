@@ -1,5 +1,4 @@
-"""Marks: held on the sample grid, edited one action at a time, written and read back exactly, and a
-file the tool did not write refused rather than adopted."""
+"""Marks: held on the sample grid, edited one action at a time, written and read back exactly."""
 from __future__ import annotations
 
 import os
@@ -45,8 +44,7 @@ def _file(tmp_path, body, header=HEADER, name="a.csv"):
 # ---------------------------------------------------------------- the file and its readers
 
 def test_the_written_file_has_exact_times_and_the_scoring_reader_accepts_it(tmp_path):
-    """Points sit at n/fs exactly with start == stop, sorted; the channel survives; an interval is
-    one row; classes come in schema order."""
+    """The file holds exact n / fs times in schema and time order, and the scorer accepts it."""
     p = mk.annotation_path(tmp_path, "clip01")
     assert p == tmp_path / "clip01_annotations.csv"
     mk.write_marks(_marks(), p)
@@ -71,8 +69,7 @@ def test_marks_survive_a_write_and_read_back_unchanged(tmp_path):
 
 
 def test_many_marks_on_a_long_clip_round_trip_exactly_and_rewrite_to_the_same_bytes(tmp_path):
-    """Random marks anywhere on a 30-minute clip at an awkward rate. Every sample index comes back
-    exactly, and writing what was read gives a byte-identical file."""
+    """Random marks on a 30-minute clip read back exactly and rewrite to identical bytes."""
     fs, n = 44_100, 44_100 * 1800
     rng = np.random.default_rng(7)
     m = mk.Marks(fs=fs, schema=THREE, n_channels=4)
@@ -153,7 +150,7 @@ def test_a_zero_byte_file_is_refused_on_resume_not_read_as_no_marks(tmp_path):
 @pytest.mark.parametrize("row", ["sine,19.0,25.0,1", "pulse,21.0,21.0,1", "sine,-0.5,1.0,1",
                                  "pulse,20.0,20.0,1"])
 def test_a_mark_outside_the_clip_is_refused_on_load(tmp_path, row):
-    """A 20 s clip holds samples 0 .. 199 999: a point at exactly 20.0 s is one past the end."""
+    """A point at exactly the clip length, one past the last sample, is refused on load."""
     with pytest.raises(ValueError, match="outside the clip|runs outside"):
         read(_file(tmp_path, row + "\n"), n_samples=200_000)
 
@@ -221,8 +218,7 @@ def test_initial_marks_given_to_the_constructor_pass_the_same_checks():
 
 
 def test_a_three_class_schema_keeps_each_class_apart(tmp_path):
-    """Duplicates are per class: a pulse and a click may share a sample, two clicks may not. The
-    file holds classes in schema order and reads back under the same schema."""
+    """Duplicates are per class, and a three-class file round-trips in schema order."""
     m = mk.Marks(fs=FS, schema=THREE, n_channels=4)
     m.add_point("click", 500, 2)
     m.add_point("pulse", 500, 1)
@@ -246,7 +242,7 @@ def test_a_three_class_schema_keeps_each_class_apart(tmp_path):
 # ---------------------------------------------------------------- warnings, never edits
 
 def test_near_duplicate_points_are_reported_not_removed():
-    """At a 2 ms warning: marks 1.5 ms apart are flagged, 2.5 ms apart are not."""
+    """At a 2 ms warning, marks 1.5 ms apart are flagged, 2.5 ms apart are not, and none removed."""
     m = new()
     for n in (1000, 1015, 2000, 2025):
         m.add_point("pulse", n, 0)
@@ -255,8 +251,7 @@ def test_near_duplicate_points_are_reported_not_removed():
 
 
 def test_near_duplicates_span_channels_and_exactly_the_tolerance_is_not_flagged():
-    """20 samples = exactly 2.0 ms at 10 kHz is not a near duplicate; 10 samples on another
-    channel is."""
+    """Near duplicates span channels, and a gap of exactly the tolerance is not flagged."""
     m = new()
     for n, c in ((1000, 0), (1010, 5), (3000, 0), (3020, 0)):
         m.add_point("pulse", n, c)
@@ -342,7 +337,7 @@ def test_adding_a_mark_records_an_edit_that_undo_reverses():
 
 
 def test_a_refused_edit_leaves_every_mark_where_it_was():
-    """Delete-then-add is all or nothing: a refused new mark puts the old one back."""
+    """A refused edit leaves every mark where it was."""
     m = new()
     m.add_interval("sine", 10_000, 15_000, 2)
     m.add_interval("sine", 30_000, 40_000, 2)
@@ -483,7 +478,7 @@ def test_the_named_row_is_the_csv_line_even_after_placeholders_were_dropped(tmp_
 @pytest.mark.parametrize("row", ["pulse,,,3", "pulse,inf,inf,3", "sine,2.0,,3", "sine,2.0,1.0,3",
                                  "pulse,2.0,1.0,3"])
 def test_a_corrupt_bound_is_refused_naming_the_row(tmp_path, row):
-    """A missing start carrying a real channel is a corrupt mark, not a placeholder."""
+    """A row with a corrupt start or stop is refused, naming the row."""
     with pytest.raises(ValueError, match="row 2"):
         mk.read_annotation(_file(tmp_path, row + "\n"), SCHEMA)
 
@@ -497,8 +492,7 @@ def test_a_truncated_last_row_is_refused_and_the_intact_file_still_reads(tmp_pat
 
 
 def test_a_file_without_a_channel_column_is_accepted_but_a_missing_time_is_refused(tmp_path):
-    """Without the column a placeholder and an unsaved time are the same row, so it is refused,
-    and the message says the file was not written by this tool."""
+    """A file with no `channel` column is accepted, but a row with no time in it is refused."""
     ok = _file(tmp_path, "pulse,1.0,1.0\n", header="name,start_seconds,stop_seconds\n")
     assert len(mk.read_annotation(ok, SCHEMA)) == 1
     bad = _file(tmp_path, "pulse,1.0,1.0\nsine,,0.0\n", header="name,start_seconds,stop_seconds\n",
@@ -525,7 +519,7 @@ def test_missing_bound_columns_and_an_empty_file_name_the_file(tmp_path):
     assert "w_annotations.csv" in str(exc.value)
 
 
-# ---------------------------------------------------------------- guards with no test before
+# ---------------------------------------------------------------- constructor and sample grid
 
 def test_initial_intervals_given_to_the_constructor_are_kept_and_checked():
     m = mk.Marks(fs=FS, schema=SCHEMA, n_channels=2,
@@ -536,7 +530,7 @@ def test_initial_intervals_given_to_the_constructor_are_kept_and_checked():
 
 
 def test_near_duplicates_at_44_1_khz_count_in_whole_samples():
-    """5 ms is 220.5 samples at 44.1 kHz: 220 apart is a pair, 221 is not."""
+    """At 44.1 kHz, 5 ms is 220.5 samples: 220 apart is a pair and 221 is not."""
     m = new(fs=44_100)
     for s in (1000, 1220, 2000, 2221):
         m.add_point("pulse", s, 0)
@@ -556,8 +550,7 @@ def test_a_time_a_hundredth_of_a_sample_off_the_grid_is_refused():
 
 
 def test_a_valid_mark_a_day_into_a_250_khz_recording_is_accepted(tmp_path):
-    """Writing n / fs and reading it back is off by a float step of n, which at 250 kHz after a
-    day is larger than 1e-6 samples; that is rounding, not a mark off the grid."""
+    """A valid mark more than a day into a 250 kHz recording is accepted despite float error."""
     fs = 250_000
     n = 33_295_562_357                  # 37 h in; (n / fs) * fs is 3.8e-6 samples from n
     assert n > fs * 86_400

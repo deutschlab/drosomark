@@ -1,22 +1,9 @@
-"""The sign-off ledger: one row per clip and annotator, recording that a marking pass was finished.
+"""The sign-off ledger: one row per clip and annotator, recording a finished marking pass.
 
-An annotation file with no rows is the same file whether the annotator opened the clip and judged it
-empty or never opened it. The ledger tells the two apart: a row says that this annotator finished
-these classes on this clip, under this convention.
-
-Columns, in order:
-
-    clip_key, annotator, classes, reviewed_utc, convention_version, convention_sha256
-
-`classes` is the `|`-joined list of the label classes the pass covered, so a pass over one class
-does not read as a finished clip. The two convention columns record the version the convention file
-declares and the sha256 of its bytes at sign-off; both are empty when no convention is configured.
-Columns added by hand after these are kept on every write.
-
-The ledger records a claim that a pass was made. It cannot show that one was: it is written at
-sign-off, after the marks, by the person who made them. What it can do is refuse every row that
-would be counted as work done while recording nothing checkable, and that is what the reader and
-the writer here do.
+An empty annotation file looks the same whether the clip was opened or not; a ledger row says
+this annotator finished these classes on this clip under this convention. Columns:
+`clip_key, annotator, classes, reviewed_utc, convention_version, convention_sha256`. `classes` is
+`|`-joined, the convention columns are empty when none is configured, and extra columns are kept.
 """
 from __future__ import annotations
 
@@ -143,16 +130,11 @@ def _parse(source: str | Path | io.StringIO, where: str) -> pd.DataFrame:
 
 def read_ledger(path: str | Path, schema: LabelSchema, annotators: Iterable[str],
                 convention_required: bool = False) -> pd.DataFrame | None:
-    """The ledger at `path`, validated, with every cell as a string, or None when there is no file.
+    """The ledger at `path`, validated, every cell a string, or None when there is no file.
 
-    None and an empty frame are different states: no file means nothing records which clips were
-    finished, a header with no rows means the record exists and nothing is signed off yet.
-
-    Refused: an empty file, a missing column, a blank clip, annotator, classes or time, whitespace
-    around a field, a convention stamp with only one of its two fields, a sha256 that is not 64
-    lowercase hex, a class not in `schema`, a repeated (clip_key, annotator), an annotator outside
-    the roster `annotators`, and a row with no convention stamp when `convention_required`. An
-    empty roster is refused too: it would admit no row and say nothing about why.
+    Refused: an empty file or roster, a missing column, a blank or padded field, a half-filled
+    convention stamp, a bad sha256, an unknown class or annotator, a repeated (clip_key, annotator),
+    and a row with no stamp when `convention_required`.
     """
     roster = _roster(annotators)
     path = Path(path)
@@ -173,14 +155,10 @@ def read_ledger_from_config(cfg: Config, path: str | Path) -> pd.DataFrame | Non
 
 def count_double_annotated(rows: pd.DataFrame | None,
                            person_of: Mapping[str, str] | None = None) -> int:
-    """Clips carrying sign-offs from two or more distinct people.
+    """The number of clips signed off by two or more distinct people.
 
-    An annotator id may be a pass rather than a person (one person marking twice, under two ids).
-    `person_of` maps such ids to the person; an id it does not name is its own person. One person's
-    two passes are one opinion twice, so they do not make a clip double-annotated.
-
-    This counts clips somebody asserted they finished, not marks two people both made. The caller
-    restricts `rows` to the clips being reported on; this function cannot tell which those are.
+    `person_of` maps an id that is one pass of a person to that person; any other id is its own
+    person. The caller restricts `rows` to the clips being reported on.
     """
     if rows is None or len(rows) == 0:
         return 0
@@ -190,12 +168,9 @@ def count_double_annotated(rows: pd.DataFrame | None,
 
 
 def own_ledger_rows(ledger: str | Path, annotator: str) -> bytes | None:
-    """This annotator's rows of the ledger, under its header, as the file's own bytes, or None when
-    it holds no row of theirs.
+    """This annotator's ledger rows under its header, byte for byte, or None when there are none.
 
-    Lines are kept byte for byte, so a returned row is exactly the row that was signed. A blank line
-    is skipped. A row that does not parse on its own line (a quoted line break) is refused, since
-    its lines could not be picked out safely.
+    Blank lines are skipped. A row that does not parse on its own line is refused.
     """
     ledger = Path(ledger)
     lines = ledger.read_bytes().splitlines(keepends=True)
@@ -328,32 +303,21 @@ def sign_off(ledger: str | Path, annotator: str, clip_keys: Sequence[str], *,
              version_pattern: str = DEFAULT_VERSION_PATTERN,
              person_of: Mapping[str, str] | None = None,
              utc: datetime | None = None) -> SignOff:
-    """Append one row per clip in `clip_keys` for `annotator` to the ledger at `ledger`.
+    """Append one row per clip in `clip_keys` for `annotator` to `ledger`, under a file lock.
 
-    `annotators` is the roster of ids allowed to sign off. `classes` defaults to every class of
-    `schema` and is stored in schema order. `queue_keys` is the whole queue and `assigned` the clips
-    this annotator was given; `sign_off_from_config` derives both from the queue file and the
-    assignment rule, which is the way to call this unless the caller already holds them.
+    `classes` defaults to every schema class. `clip_rate` and `clip_channels` give each clip's rate
+    and channel count, as a mapping or a function of the key. `sign_off_from_config` derives
+    `queue_keys` and `assigned` from the queue file.
 
-    Each clip's annotation file is `annotation_path(annotator_dir, clip_key)`. `clip_rate` gives
-    each clip's sample rate and `clip_channels` (optional) its channel count, each as a mapping or a
-    function of the clip key. With a convention configured (`convention_path`), `convention_version`
-    is required and must equal the version the file declares; the file is read and hashed now, so
-    the row records the rules as they stand at sign-off.
+    Raises SignOffRefused, writing nothing, for:
 
-    Every refusal raises SignOffRefused before anything is written: a blank, malformed or
-    unrostered annotator; unknown classes; a clip in no row of the queue, or not assigned to this
-    annotator; a clip given twice; a clip with no annotation file, or one `read_annotation` refuses,
-    or with two marks of a signed-off point class closer than `duplicate_warn_ms` (one event marked
-    twice); a missing, CRLF or unversioned convention, or a version that does not match it; a
-    version given with no convention configured; a ledger the reader refuses, including a row with
-    no convention stamp when a convention is configured; a clip this annotator already signed off
-    (a repeat is refused, not updated, so a later narrower pass cannot replace an earlier one
-    unseen); and a clip already signed off by anyone under a different convention, so one clip's
-    records are never made under two sets of rules.
-
-    The ledger is read, checked and rewritten under a lock (`<ledger>.lock`), so sign-offs made
-    at the same time by other processes or threads all keep their rows.
+    - an invalid or unrostered annotator, or unknown classes;
+    - no clip, a repeated clip, or a clip not in the queue or not assigned;
+    - a missing or unreadable annotation file, a clip with no known rate, or two point marks
+      closer than `duplicate_warn_ms`;
+    - a missing, CRLF or unversioned convention, a version mismatch, or a version given with none;
+    - a ledger the reader refuses;
+    - a clip this annotator already signed off, or one signed off under another convention.
     """
     ledger = Path(ledger)
     try:
@@ -471,12 +435,8 @@ def sign_off_from_config(cfg: Config, ledger: str | Path, annotator: str,
                          classes: Iterable[str] | str | None = None,
                          convention_version: str | None = None,
                          utc: datetime | None = None) -> SignOff:
-    """`sign_off` with everything the configuration decides taken from `cfg`.
-
-    The queue is read from `queue_path` and must name exactly the clips in `clip_set`; the clips
-    this annotator was given follow from it under `assignment.rule`, so a caller cannot disagree
-    with the queue about who holds what. The roster, the person behind each id, the convention, the
-    duplicate threshold and (when `channels.count` is set) the channel count come from `cfg` too.
+    """`sign_off` with the queue, assignment, roster, `person_of`, convention, duplicate threshold
+    and channel count taken from `cfg`. The queue at `queue_path` must name exactly `clip_set`.
     """
     a = cfg["assignment"]
     try:

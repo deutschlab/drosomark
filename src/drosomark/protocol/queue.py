@@ -1,16 +1,9 @@
 """The clip queue and who is assigned which part of it.
 
-The queue is a CSV with two required columns: `order` (whole numbers, one per row) and `clip_key`.
-The queue order is the `order` column. It is fixed when the queue is made, and nothing here re-sorts
-it by key, by name or by anything else: a prefix of it is an assignment, so a different order would
-quietly assign different clips.
-
-Assignment rules (`assignment.rule` in the configuration):
-
-- `all`: every annotator is assigned the whole queue.
-- `prefix:N`: the coverage annotator (`assignment.coverage_annotator`) is assigned the whole queue,
-  everyone else its first N rows. A prefix rather than a selection, so the overlap two annotators
-  share is not chosen by anyone.
+The queue is a CSV with `order` and `clip_key` columns. Its order is the `order` column and is
+never re-sorted, because a prefix of it is an assignment. `assignment.rule` is `all` (everyone
+gets the whole queue) or `prefix:N` (the coverage annotator gets it all, everyone else its first
+N rows).
 """
 from __future__ import annotations
 
@@ -29,14 +22,8 @@ QUEUE_COLUMNS = ("order", "clip_key")
 def read_queue(path: str | Path, known_keys: Iterable[str]) -> list[str]:
     """The clip keys of the queue at `path`, in queue order.
 
-    `known_keys` is the clip set the queue was made for, and the queue must name exactly those
-    clips: a queue key with no clip assigns something nobody can open, and a clip missing from the
-    queue is assigned to nobody.
-
-    Refused: a missing file, a missing `order` or `clip_key` column, an `order` value that is not a
-    whole number or is repeated (a tie leaves the order to the file's row order), a blank key, a key
-    with surrounding whitespace, a key `check_clip_key` refuses, a key listed twice (a prefix of
-    rows would then hold fewer clips than it says), and a queue that names other clips than
+    Refused: a missing file or column, an `order` that is not a whole number or repeats, a blank,
+    padded, invalid or repeated key, and a queue that does not name exactly the clips in
     `known_keys`.
     """
     if known_keys is None or isinstance(known_keys, str):

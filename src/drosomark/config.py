@@ -1,7 +1,7 @@
 """Settings: one YAML file over the packaged defaults.
 
-A project file only needs the keys that differ from `default.yaml`. Unknown keys are refused, so a
-misspelt setting fails loudly instead of being ignored while the default silently applies.
+A project file holds only the keys that differ from `default.yaml`. Unknown keys are refused, so
+a misspelt setting fails instead of the default silently applying.
 """
 from __future__ import annotations
 
@@ -18,8 +18,7 @@ from drosomark.protocol.names import check_annotator_id
 from drosomark.schema import LabelSchema
 from drosomark.stats.bounds import audit_ladder
 
-# Sections whose keys a project may extend freely. Everywhere else, every key must already exist in
-# the defaults.
+# Sections that may hold keys the defaults lack. Elsewhere every key must exist in the defaults.
 _OPEN_SECTIONS: frozenset[str] = frozenset({"assignment.person_of"})
 
 

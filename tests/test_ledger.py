@@ -1,9 +1,4 @@
-"""The sign-off ledger: what the reader refuses, and every refusal of the writer.
-
-Most tests here target a ledger that would record nothing useful: a row for a class nothing reads,
-one pass counted twice, a pass under rules the annotator did not read, or a clip they were never
-given. Each refusal is checked to fire before anything is written.
-"""
+"""The sign-off ledger: what the reader refuses, and that each sign-off refusal writes nothing."""
 import hashlib
 import os
 import subprocess
@@ -66,8 +61,9 @@ def conv(tmp_path):
 
 
 def annotations(ledger, annotator, keys=QUEUE, body=""):
-    """Header-only (or `body`) annotation files for `keys` in `annotator`'s folder beside the
-    ledger, created only where none exists yet."""
+    """Write header-only (or `body`) annotation files for `keys` beside the ledger, where none
+    exists yet.
+    """
     d = ledger.parent / annotator
     d.mkdir(parents=True, exist_ok=True)
     for k in keys:
@@ -116,7 +112,7 @@ def test_a_ledger_with_an_older_header_and_rows_is_refused_and_names_the_columns
 
 
 def test_every_cell_reads_as_a_string(tmp_path):
-    """A clip key of digits must not become a number, or `007` and `7` would be one clip."""
+    """A clip key of digits reads as a string, so `007` and `7` stay two clips."""
     p = write_ledger(tmp_path / REVIEW_LEDGER, [row(clip_key="007")])
     assert read_ledger(p, SCHEMA, ROSTER)["clip_key"].tolist() == ["007"]
 
@@ -124,7 +120,7 @@ def test_every_cell_reads_as_a_string(tmp_path):
 # ------------------------------------------------------------ reading: rows that record nothing
 
 def test_an_unknown_class_name_is_refused(tmp_path):
-    """`Pulse` is not `pulse`: a pass against a name nothing reads reviews nothing."""
+    """A class name not in the schema, such as `Pulse` for `pulse`, is refused."""
     p = write_ledger(tmp_path / REVIEW_LEDGER, [row(classes="Pulse")])
     with pytest.raises(ValueError, match="'Pulse'.* not in"):
         read_ledger(p, SCHEMA, ROSTER)
@@ -155,7 +151,7 @@ def test_a_blank_field_is_refused(tmp_path, col):
 
 @pytest.mark.parametrize("col", ["clip_key", "annotator", "convention_version"])
 def test_whitespace_around_a_field_is_refused(tmp_path, col):
-    """`a1 ` beside `a1` would read as two annotators."""
+    """A field with surrounding whitespace, such as `a1 `, is refused."""
     p = write_ledger(tmp_path / REVIEW_LEDGER, [row(), row(**{col: row()[col] + " "})])
     with pytest.raises(ValueError, match=f"whitespace\\s+in `{col}`"):
         read_ledger(p, SCHEMA, ROSTER)
@@ -261,7 +257,7 @@ def test_the_counts_restrict_to_the_queue_and_count_people(ledger, conv):
 # -------------------------------------------------------------------- sign-off: the refusals
 
 def test_a_second_sign_off_by_the_same_annotator_is_refused_and_the_first_is_kept(ledger, conv):
-    """Last-write-wins would let a later pulse-only pass replace an earlier pulse+sine one."""
+    """A repeat sign-off by one annotator is refused and the first row is kept."""
     sign(ledger, conv, ["kq"], classes="pulse,sine")
     before = ledger.read_bytes()
     with pytest.raises(SignOffRefused, match="already carry a sign-off by 'a1'"):
@@ -358,7 +354,7 @@ def test_an_annotator_outside_a_given_roster_is_refused(ledger, conv):
 
 
 def test_a_clip_signed_under_another_convention_cannot_gain_a_second_record(ledger, conv):
-    """An amendment part-way through a pass would put a definition change inside the agreement."""
+    """A clip signed off under one convention cannot be signed off under another."""
     sign(ledger, conv, ["kq"], annotator="a1")
     conv.write_bytes(b"CONVENTION VERSION: `v2`.\nMark the onset.\n")
     with pytest.raises(SignOffRefused, match="under a different convention"):
@@ -368,7 +364,7 @@ def test_a_clip_signed_under_another_convention_cannot_gain_a_second_record(ledg
 
 
 def test_a_clip_signed_under_the_same_version_but_other_bytes_is_refused(ledger, conv):
-    """The hash, not the version string, is what pins the rules."""
+    """A clip signed off under the same version but different convention bytes is refused."""
     sign(ledger, conv, ["kq"], annotator="a1")
     conv.write_bytes(b"CONVENTION VERSION: `v1`.\nMark the onset instead.\n")
     with pytest.raises(SignOffRefused, match="under a different convention"):
@@ -543,7 +539,7 @@ def test_a_channel_past_the_clips_count_is_refused_when_the_count_is_known(ledge
 @pytest.mark.parametrize("fs, gap, refused", [(10_000, 49, True), (10_000, 50, False),
                                               (44_100, 220, True), (44_100, 221, False)])
 def test_two_point_marks_closer_than_the_warning_are_refused(ledger, conv, fs, gap, refused):
-    """5 ms is 50 samples at 10 kHz and 220.5 at 44.1 kHz, counted in whole samples."""
+    """Point marks closer than the duplicate warning are refused, counted in whole samples."""
     a, b = 1000, 1000 + gap
     annotations(ledger, "a1", keys=["kq"],
                 body=f"pulse,{a / fs!r},{a / fs!r},0\npulse,{b / fs!r},{b / fs!r},3\n")

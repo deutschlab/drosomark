@@ -1,18 +1,9 @@
 """The clip reader contract: a file in, `(data, fs)` out.
 
-`data` is float64 with shape `(samples, channels)`, every sample finite, each channel's mean
-over the whole clip removed. `fs` is the sample rate in Hz, a positive whole number. The channel
-count is read from the data. A caller that knows how many channels its rig records passes
-`expected_channels`, and a clip with any other count is refused rather than drawn with channels
-missing or misnamed. Without it, an array with more channels than samples is refused: it is far
-more likely a `(channels, samples)` array stored the other way round than a real recording.
-
-The values are kept in the units the format stores. Only the WAV reader rescales: WAV integer
-samples are mapped to full scale 1.0, so an int16 and a float WAV of one recording read alike.
-`.npz`, `.npy` and HDF5 samples come back as stored (volts, counts, or whatever the rig wrote).
-
-A reader only has to say how its format stores the samples and the rate (`read_raw`). The checks and
-the mean removal are shared, so every format is held to the same rules.
+`data` is finite float64 `(samples, channels)` with each channel's mean removed, and `fs` a
+positive whole rate in Hz. With `expected_channels`, any other channel count is refused; without
+it, more channels than samples is refused as a likely transposed array. Only WAV integers are
+rescaled, to full scale 1.0; other formats keep their stored units.
 """
 from __future__ import annotations
 
@@ -27,8 +18,8 @@ Clip = tuple[np.ndarray, int]
 def whole_rate(value: object, source: str) -> int:
     """`value` as a positive whole sample rate, or a ValueError naming `source`.
 
-    A rate such as 10000.5 is refused rather than truncated: every mark is stored as a sample
-    index and written as index / fs, so a rate off by a fraction moves every mark.
+    A fractional rate is refused rather than truncated: marks are stored as sample indices and
+    written as index / fs.
     """
     try:
         arr = np.asarray(value)
@@ -45,10 +36,9 @@ def whole_rate(value: object, source: str) -> int:
 
 def finish_clip(data: object, fs: object, source: str | Path,
                 expected_channels: int | None = None) -> Clip:
-    """Check a decoded clip and return it as `(float64 [samples, channels] demeaned, fs)`.
+    """Check a decoded clip and return `(float64 [samples, channels] demeaned, fs)`.
 
-    A one-dimensional array is one channel. The clip is one contiguous segment, so removing each
-    channel's mean over the whole clip is exact; nothing else is done to the samples.
+    A one-dimensional array is one channel. Nothing else is done to the samples.
     """
     x = np.asarray(data)
     if not np.issubdtype(x.dtype, np.number):

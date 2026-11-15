@@ -1,8 +1,7 @@
 """Atomic writes and a cross-process file lock.
 
-An interrupted write must never leave a half-written annotation or ledger, and two writers that
-read, check and rewrite one file must take turns, or the second silently drops the first one's
-rows.
+An interrupted write never leaves a half-written file, and writers that read, check and rewrite
+one file take turns.
 """
 from __future__ import annotations
 
@@ -27,7 +26,7 @@ def _current_umask() -> int:
     return old
 
 
-# Read once at import, because reading it means setting it, which is not safe while threads run.
+# Read once at import: reading the umask sets it, which is unsafe while threads run.
 _UMASK = _current_umask()
 
 
@@ -56,10 +55,8 @@ def _atomic_bytes(data: bytes, dest: Path) -> None:
 
 
 def atomic_csv(df: pd.DataFrame, dest: str | Path) -> None:
-    """Write `df` to `dest` atomically, without the index.
-
-    UTF-8 and `\\n` line endings are named rather than left to the platform, so the same rows hash
-    the same everywhere.
+    """Write `df` to `dest` atomically, without the index, as UTF-8 with `\\n` line endings so
+    the same rows hash the same on every platform.
     """
     text = df.to_csv(index=False, lineterminator="\n")
     _atomic_bytes(text.encode("utf-8"), Path(dest))
@@ -109,12 +106,9 @@ def _os_unlock(fd: int) -> None:
 def file_lock(path: str | Path, timeout_s: float = LOCK_TIMEOUT_S) -> Iterator[None]:
     """Hold an exclusive lock on `path` for the duration of the block.
 
-    The lock is taken on `<path>.lock`, through the operating system (`flock` on POSIX, `msvcrt`
-    on Windows), so it excludes other processes and other threads alike, and it is released when
-    its holder exits, however it exits: a crashed writer leaves no stale lock behind. The lock file
-    itself is left in place; deleting it would let two writers lock two different files.
-
-    Raises TimeoutError when the lock is not free within `timeout_s` seconds.
+    The lock is an OS lock on `<path>.lock` (`flock` or `msvcrt`), so it excludes other processes
+    and threads and is released however its holder exits. The lock file is left in place. Raises
+    TimeoutError when the lock is not free within `timeout_s` seconds.
     """
     lock_path = Path(str(path) + LOCK_SUFFIX)
     lock_path.parent.mkdir(parents=True, exist_ok=True)

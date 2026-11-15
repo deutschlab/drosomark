@@ -1,6 +1,5 @@
-# drosomark default settings. Copy this file, change what differs for your rig, and pass it with
-# --config. Every value here was a constant in the tools this package grew from; the defaults reproduce
-# them for a nine-microphone, 10 kHz Drosophila courtship-song rig.
+# drosomark default settings, for a nine-microphone, 10 kHz Drosophila courtship-song rig.
+# Copy this file, change what differs for your rig, and pass it with --config.
 
 # What can be marked. A point is one sample (a pulse); an interval has a start and a stop (a sine bout).
 # `span_s` is the fixed view width while marking that class.
@@ -51,11 +50,10 @@ convention:
   path: null                                   # null: sign-offs carry no convention stamp
   version_pattern: "CONVENTION VERSION:\\s*`([^`]+)`"
 
-# Who marks what. `annotators` lists every id allowed to sign off; a sign-off needs it, so a
-# misspelt id is refused rather than counted as a new person. `person_of` maps an id that is one
-# pass of a person (say `a1_pass2`) to that person, so their two passes do not count as two people.
-# `all`: every annotator gets the whole queue. `prefix:N`: one coverage annotator gets the whole
-# queue, everyone else its first N rows (a prefix, so the overlap is not chosen).
+# Who marks what. `annotators` lists every id allowed to sign off, so a misspelt id is refused.
+# `person_of` maps an id that is one pass of a person (say `a1_pass2`) to that person.
+# `rule`: `all` gives everyone the whole queue; `prefix:N` gives the coverage annotator the whole
+# queue and everyone else its first N rows.
 assignment:
   annotators: []
   person_of: {}

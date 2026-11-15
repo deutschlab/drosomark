@@ -1,4 +1,4 @@
-"""Settings load over the packaged defaults, refuse what they can't use, and name the classes."""
+"""Settings load over the packaged defaults, refuse what they cannot use, and name the classes."""
 import pytest
 
 from drosomark.config import load_config

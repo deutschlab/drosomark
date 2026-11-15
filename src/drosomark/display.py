@@ -1,17 +1,9 @@
 """Display settings resolved for one clip's sample rate.
 
-The configuration states display settings in seconds and Hz, which mean the same thing at any rate.
-`resolve_display(cfg, fs)` turns them into the sample counts the filters and spectrograms take for a
-clip sampled at `fs`, and refuses settings that cannot work at that rate:
-
-- the point band-pass must stop below the Nyquist frequency, `fs / 2`;
-- each spectrogram panel must lie below `fs / 2` and hold at least `MIN_BINS` frequency bins between
-  its `fmin_hz` and `fmax_hz`, or it draws a few smeared rows;
-- the filter padding must cover the band-pass filter's settling time, or the ends of the clip show
-  the filter's start-up transient instead of the signal.
-
-Axis ticks are the configured list, or with `axis_ticks_hz: null` the multiples of
-`mains_fundamental_hz`, in each case kept to the panel's own range.
+The configuration gives display settings in seconds and Hz. `resolve_display(cfg, fs)` turns them
+into sample counts for a clip at `fs`, and refuses a band-pass or panel above the Nyquist
+frequency, a panel with fewer than `MIN_BINS` bins, and filter padding shorter than the band-pass
+settling time.
 """
 from __future__ import annotations
 
@@ -36,8 +28,10 @@ SETTLE_SEARCH_PERIODS = 50
 
 @dataclass(frozen=True)
 class SpectrogramSettings:
-    """One spectrogram panel at one sample rate: window and overlap in samples, the frequency range
-    shown, its axis ticks, and how many frequency bins fall inside that range."""
+    """One spectrogram panel at one rate: window and overlap in samples, the frequency range, its
+    ticks and the number of bins in range. Ticks are `axis_ticks_hz`, or multiples of
+    `mains_fundamental_hz` when that is null.
+    """
 
     nperseg: int
     noverlap: int
@@ -61,9 +55,10 @@ class Display:
 
 
 def filter_settling_s(band_hz: tuple[float, float], order: int, fs: int) -> float:
-    """Seconds until the Butterworth band-pass's impulse response stays below `SETTLE_FRACTION`
-    of its peak. If it has not settled within `SETTLE_SEARCH_PERIODS` periods of the low edge, the
-    whole searched span is returned, which is then a lower bound."""
+    """Seconds until the band-pass impulse response stays below `SETTLE_FRACTION` of its peak.
+    If it has not settled within `SETTLE_SEARCH_PERIODS` periods of the low edge, the searched span
+    is returned as a lower bound.
+    """
     lo, hi = band_hz
     sos = butter(order, [lo, hi], btype="band", fs=fs, output="sos")
     n = max(2, math.ceil(fs * SETTLE_SEARCH_PERIODS / lo))
@@ -109,8 +104,9 @@ def _panel(cfg: Config, name: str, fs: int) -> SpectrogramSettings:
 
 
 def resolve_display(cfg: Config, fs: object) -> Display:
-    """The display settings of `cfg` in samples for a clip sampled at `fs` Hz, or ValueError
-    naming the setting that cannot work at that rate."""
+    """The display settings of `cfg` in samples for a clip at `fs` Hz, or ValueError naming the
+    setting that cannot work at that rate.
+    """
     fs = whole_rate(fs, "resolve_display")
     d = cfg["display"]
     lo, hi = (float(v) for v in d["point_band_hz"])

@@ -63,7 +63,7 @@ def test_with_one_non_event_the_bound_has_its_closed_form(n, conf):
 @pytest.mark.parametrize("k, n", [(0, 5), (1, 20), (3, 40), (10, 100), (49, 50)])
 @pytest.mark.parametrize("conf", [0.9, 0.95, 0.99])
 def test_the_bound_is_the_rate_at_which_k_or_fewer_has_probability_one_minus_conf(k, n, conf):
-    """The defining property, checked with the binomial CDF rather than the beta quantile."""
+    """At the bound, k or fewer events has binomial probability 1 - conf."""
     upper = clopper_pearson_upper(k, n, conf)
     assert binom.cdf(k, n, upper) == pytest.approx(1 - conf, rel=1e-6)
     assert upper == pytest.approx(beta.ppf(conf, k + 1, n - k), rel=1e-12)
@@ -96,7 +96,7 @@ def test_the_bound_rises_with_confidence():
 
 
 def test_the_exact_bound_passes_a_flawless_audit_of_the_size_a_wilson_bound_would_fail():
-    """At 0 of 59 the exact 95% bound is under 5%; the Wilson z = 1.96 limit is not."""
+    """At 0 of 59 the exact 95% bound is under 5% and the Wilson z = 1.96 limit is not."""
     z = 1.96
     wilson_upper_at_zero = z**2 / (59 + z**2)
     assert wilson_upper_at_zero > 0.05
@@ -202,7 +202,7 @@ def test_a_group_passes_at_its_ladder_size_and_not_one_clip_before():
 
 
 def test_a_small_clean_looking_group_is_not_passed():
-    """Clean but short: a bound that dips below tolerance early does not pass the group."""
+    """A group whose bound is below tolerance before its audit size does not pass."""
     res = group_bounds({"g": 300}, {}, conf=0.95, tol=0.05, min_audited=400)["g"]
     assert res.clean and not res.reached_min and not res.passed
 
@@ -257,8 +257,9 @@ def test_the_confidence_level_must_be_given():
 
 
 def _false_clean_rate(p, conf, tol, first, last):
-    """Exact chance that a group whose true error rate is `p` is called clean when the bound is
-    re-checked after every clip from `first` to `last` and the audit stops at the first pass."""
+    """Exact chance that a group with true error rate `p` is called clean when the bound is
+    re-checked after every clip from `first` to `last`, stopping at the first pass.
+    """
     dist = np.zeros(last + 2)
     dist[0] = 1.0                       # probability of k wrong so far, among paths still going
     passed = 0.0
@@ -275,9 +276,9 @@ def _false_clean_rate(p, conf, tol, first, last):
 
 
 def test_rechecking_after_every_clip_keeps_the_false_clean_rate_near_five_percent():
-    """The stated reason for conf 0.99: at the tolerance itself, looks from 90 to 800 clips pass
-    a not-clean group with probability 0.054. At conf 0.95 the same looks pass it a fifth of the
-    time, and a single look at 90 clips has the nominal 1%."""
+    """At the tolerance, looks from 90 to 800 pass a group with probability 0.054 at conf 0.99,
+    0.20 at conf 0.95, and 0.01 for one look at 90.
+    """
     assert _false_clean_rate(0.05, 0.99, 0.05, 90, 800) == pytest.approx(0.0542, abs=5e-4)
     assert _false_clean_rate(0.05, 0.95, 0.05, 90, 800) == pytest.approx(0.1998, abs=5e-4)
     assert _false_clean_rate(0.05, 0.99, 0.05, 90, 90) == pytest.approx(0.0099, abs=5e-4)

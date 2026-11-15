@@ -1,20 +1,11 @@
 """Clip readers, chosen by file extension.
 
-`load_clip(path)` picks the reader registered for the file's suffix and returns
-`(float64 [samples, channels] with each channel's mean removed, fs)`. Built in: `.npz`, `.npy`
-(rate from a JSON sidecar), `.wav`, `.h5` / `.hdf5` (needs h5py).
+`load_clip(path)` returns `(float64 [samples, channels], fs)` with each channel's mean removed.
+Built in: `.npz`, `.npy` (rate from a JSON sidecar), `.wav`, `.h5` / `.hdf5` (needs h5py).
+Samples keep their stored units; only WAV integers are scaled to full scale 1.0.
 
-Samples keep the units the file stores them in, with one exception: WAV integer samples are scaled
-to full scale 1.0 (see `drosomark.readers.wav`). An `.npz`, `.npy` or HDF5 clip in volts reads in
-volts.
-
-A project with its own format registers a reader once, before loading clips:
-
-    register_reader(".dat", my_function)          # my_function(path) -> (data, fs)
-    register_reader(".h5", Hdf5Reader(dataset="audio"), replace=True)
-
-A function gets the same checks as a built-in reader (shape, finite samples, whole positive rate,
-the expected channel count, mean removal).
+Add a format with `register_reader(".dat", fn)`, where `fn(path) -> (data, fs)` gets the same
+checks as a built-in reader.
 """
 from __future__ import annotations
 
@@ -47,8 +38,7 @@ def register_reader(ext: str, reader: ClipReader | Callable[[Path], tuple[np.nda
                     replace: bool = False) -> None:
     """Use `reader` for files ending in `ext` (case-insensitive, the dot optional).
 
-    An extension that already has a reader is refused unless `replace=True`, so two plug-ins cannot
-    silently take the same format from each other.
+    An extension that already has a reader is refused unless `replace=True`.
     """
     key = _suffix(ext)
     if key in _REGISTRY and not replace:

@@ -1,17 +1,9 @@
 """Cluster block bootstrap: resample whole clusters of rows with replacement.
 
-Audited clips are not independent trials. Clips from one recording share its noise floor, its
-mains level and its microphones, so one fault spoils a run of them at once, and an exact binomial
-bound over clips is then too narrow. Resampling whole clusters, the independent units, prices that
-dependence in. The cluster is whatever unit is independent in the experiment (a recording, or a
-rig and day); resampling a finer unit understates the interval. With every clip its own cluster
-(no cluster column configured), the resampling is an ordinary iid bootstrap over clips and prices
-in no dependence at all.
-
-A percentile bootstrap with few clusters undercovers: with fewer than about ten clusters the
-quantile it returns sits below the true upper limit more often than its level says. It is an
-approximate interval for reading the dependence, not a bound to call a set clean with; that is
-the exact limit in :mod:`drosomark.stats.bounds`.
+Clips from one recording share faults, so an exact bound over clips is too narrow. Resampling the
+independent unit (a recording, or a rig and day) prices that in. With no cluster column each clip
+is its own cluster and the bootstrap is iid. The percentile quantile is approximate, not a bound,
+and undercovers with fewer than about ten clusters.
 """
 from __future__ import annotations
 
@@ -43,8 +35,9 @@ def _kind(v: object) -> str:
 
 
 def _labels(cluster_ids: object) -> np.ndarray:
-    """The labels as an array, refusing a mix of types. Checked on the values as given, before
-    NumPy would quietly turn `[3, "3"]` into two equal strings."""
+    """The labels as an array, refusing mixed types before NumPy turns `[3, "3"]` into two
+    equal strings.
+    """
     if isinstance(cluster_ids, np.ndarray) and cluster_ids.dtype != object:
         return cluster_ids
     values = list(cluster_ids.tolist() if isinstance(cluster_ids, np.ndarray) else cluster_ids)
@@ -64,19 +57,9 @@ def cluster_block_bootstrap_indices(
 ) -> np.ndarray:
     """Draw ``n_boot`` cluster bootstrap replicates, as row-index blocks.
 
-    ``cluster_ids`` holds one label per row. Each replicate draws as many clusters as there are,
-    with replacement, and takes all the rows of each drawn cluster.
-
-    Returns an object array of length ``n_boot``. Each element is a list of 1-D int arrays, one per
-    drawn cluster instance, so a cluster drawn twice appears as two separate blocks. For a pooled
-    statistic, flatten a replicate with ``np.concatenate``. For a statistic aggregated within each
-    cluster, iterate the blocks: re-grouping the flattened indices by cluster id would merge the
-    duplicate draws and understate the interval.
-
-    Rows with no label (``None`` or NaN) are not resampled, and a warning says how many were left
-    out. A single cluster gives identical replicates and a zero-width interval, which is the
-    absence of between-cluster variance, not precision; that also warns. No labelled rows at all
-    raises ``ValueError``.
+    Returns an object array of ``n_boot`` replicates, each a list of int row arrays, one per drawn
+    cluster, so a cluster drawn twice is two blocks. Unlabelled rows are dropped with a warning, a
+    single cluster warns (zero-width interval), and no labelled rows raises ValueError.
     """
     cluster_ids = _labels(cluster_ids)
     labelled = pd.notna(cluster_ids)
@@ -116,16 +99,9 @@ def cluster_bootstrap_quantile(
 ) -> float:
     """The ``conf`` percentile quantile of the cluster-bootstrapped rate ``flags.mean()``.
 
-    ``flags`` marks each audited clip as wrong (true) or not, and ``clusters`` gives each clip's
-    cluster label; pass each clip's own key to get an iid bootstrap. The result is the ``conf``
-    quantile of the rate over ``n_boot`` replicates from :func:`cluster_block_bootstrap_indices`,
-    seeded with ``seed``.
-
-    It is an approximate percentile quantile, not a confidence bound: it undercovers with few
-    clusters (a warning fires below ``MIN_CLUSTERS``), and with no flagged clip every replicate is
-    zero, so it is 0.0, which is the absence of variance, not precision. Call a set clean with the
-    exact limit (:func:`drosomark.stats.bounds.clopper_pearson_upper`), and use this to see how much
-    wider clustering makes the interval.
+    An approximate quantile, not a confidence bound: it undercovers with few clusters (a warning
+    fires below ``MIN_CLUSTERS``) and is 0.0 when nothing is flagged. Pass each clip's own key as
+    its cluster for an iid bootstrap. Call a set clean with ``clopper_pearson_upper``.
     """
     flags = np.asarray(flags)
     clusters = _labels(clusters)

@@ -52,7 +52,7 @@ def _signal(n=2000, c=9, seed=0, pedestal=1.87):
 # ---------------------------------------------------------------- shared checks (via .npz)
 
 def test_a_clip_loads_with_each_channels_pedestal_removed_and_nothing_else_changed(tmp_path):
-    """The only change to the samples is the per-channel mean: data == x - x.mean(axis=0)."""
+    """A loaded clip equals the stored samples minus each channel's mean."""
     x = _signal()
     got, fs = load_clip(_npz(tmp_path, x))
     assert fs == FS and isinstance(fs, int)
@@ -212,7 +212,7 @@ def test_npy_refuses_a_bad_sidecar(tmp_path, text, match):
 # ---------------------------------------------------------------- .wav
 
 def test_int16_wav_is_scaled_so_full_scale_is_one(tmp_path):
-    """-32768 -> -1.0 and 16384 -> 0.5 exactly; 32767 -> 32767/32768, not 1.0."""
+    """int16 WAV maps -32768 to -1.0, 16384 to 0.5 and 32767 to 32767/32768."""
     raw = np.array([[-32768, 0], [0, 16384], [32767, -16384], [100, 1]], dtype=np.int16)
     p = tmp_path / "c.wav"
     wavfile.write(p, FS, raw)

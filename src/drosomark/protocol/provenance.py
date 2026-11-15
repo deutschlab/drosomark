@@ -1,21 +1,9 @@
 """Which code made a set of marks: file hashes, git state and the tool-version log.
 
-The marks files cannot say which tool wrote them, and a tool edited between two sessions changes
-what a click stores. So each annotator's folder carries a log, appended to and never rewritten:
-
-- one SESSION line each time the tool starts (or its code or settings change), naming the tool, the
-  annotator, the git commit and dirty flag, the sha256 of every file of the installed drosomark
-  package, the convention's version and sha256, and the library versions;
-- one SAVE line per saved change, naming the clip and the sha256 of its file after the write.
-
-Each line is a UTC timestamp followed by whitespace-separated `key=value` fields. A value never
-contains whitespace; an absent value is written `none`.
-
-The tool files are computed from the installed package, so the list follows the code rather than a
-hand-kept list. A project can pin them: a manifest of expected hashes (`sha256sum` format,
-`<hex>  <path>` per line) is compared with the installed files, and any difference is refused before
-a mark can be made. Git information is optional: outside a repository the commit reads `unknown` and
-the dirty flag `none`.
+Each annotator's folder holds an append-only log: a session line when the tool starts (git commit
+and dirty flag, package file hashes, convention stamp, library versions) and a save line per
+saved change (the clip and its file's sha256). A `sha256sum` manifest can pin the installed
+files.
 """
 from __future__ import annotations
 
@@ -57,9 +45,9 @@ def file_sha256(path: str | Path) -> str:
 
 
 def tool_files(root: str | Path | None = None) -> dict[str, Path]:
-    """The files of the package at `root` (default: the installed drosomark) whose bytes decide what
-    the tool does, keyed by their path as `<package>/<relative path>` with `/` separators, in sorted
-    order. Python sources and YAML settings; compiled caches are left out."""
+    """The `.py` and `.yaml` files of the package at `root` (default: the installed drosomark),
+    keyed `<package>/<relative path>` in sorted order, caches excluded.
+    """
     root = Path(root).resolve() if root is not None else _PACKAGE_DIR
     out = {}
     for f in root.rglob("*"):
@@ -76,10 +64,8 @@ def tool_hashes(root: str | Path | None = None) -> dict[str, str]:
 
 
 def combined_sha256(hashes: Mapping[str, str]) -> str:
-    """One digest over a set of file hashes: sha256 of the sorted `<hex>  <path>` lines.
-
-    It changes when any file changes, appears or disappears, and does not depend on the order the
-    hashes were gathered in.
+    """One digest over a set of file hashes: sha256 of their sorted manifest text, so it does not
+    depend on the order the hashes were gathered in.
     """
     return hashlib.sha256(manifest_text(hashes).encode("utf-8")).hexdigest()
 
@@ -160,9 +146,9 @@ def check_pinned_tool(manifest: str | Path | None,
 
 @lru_cache(maxsize=8)
 def _tracked_here(file: Path) -> bool:
-    """Does a git repository track `file` itself? Answers False outside any repository, and for an
-    untracked copy (an install inside someone else's checkout), so the stamp never names a commit
-    of unrelated code."""
+    """Whether a git repository tracks `file` itself. False outside a repository and for an
+    untracked copy inside another checkout.
+    """
     try:
         subprocess.run(["git", "ls-files", "--error-unmatch", file.name], cwd=str(file.parent),
                        check=True, capture_output=True, text=True, encoding="utf-8")
@@ -190,11 +176,7 @@ def git_commit(cwd: str | Path | None = None) -> str:
 
 
 def git_dirty(cwd: str | Path | None = None) -> bool | None:
-    """True when that repository has uncommitted changes, None when there is no repository.
-
-    A clean commit beside uncommitted edits would be false provenance: the code that ran cannot be
-    rebuilt from that commit alone.
-    """
+    """True when that repository has uncommitted changes, None when there is no repository."""
     here = Path(__file__).resolve()
     if cwd is None and not _tracked_here(here):
         return None
@@ -286,14 +268,10 @@ def log_save(log: str | Path, clip_key: str, sha256: str | None,
 def read_log(path: str | Path) -> dict:
     """The log as `{"records": [...], "torn_last_line": bool}`.
 
-    A record is one non-blank line: `line` (1-based), `kind` (`tool` for a session line, `save`
-    for a saved change, `other` for anything else), `utc` and the line's fields. CRLF endings and a
-    byte-order mark read as the same lines.
-
-    Lines are appended whole, so a last line with no newline is a write cut off mid-line: it is
-    dropped and reported. Anything else that cannot be a whole line is refused by line number:
-    bytes that are not UTF-8, NUL bytes (a crash mid-write), or a token that is not `key=value`,
-    which is how a torn line glued to the next one reads.
+    Each record is a non-blank line's fields plus `line`, `kind` (`tool`, `save` or `other`) and
+    `utc`. CRLF endings and a byte-order mark are accepted. A last line with no newline is dropped
+    and reported. Refused by line number: non-UTF-8 bytes, NUL bytes, and a token that is not
+    `key=value`.
     """
     path = Path(path)
     text = path.read_bytes().decode("utf-8", errors="replace").removeprefix("﻿")
@@ -320,6 +298,6 @@ def read_log(path: str | Path) -> dict:
                              "log.")
         fields = dict(t.split("=", 1) for t in tokens[1:])
         kind = "tool" if "tool" in fields else "save" if fields.get("event") == "save" else "other"
-        # The line's own fields first, so a field cannot stand in for the line number or kind.
+        # Fields first, so a field named `line`, `kind` or `utc` cannot override them.
         out.append({**fields, "line": i, "kind": kind, "utc": tokens[0]})
     return {"records": out, "torn_last_line": torn}
