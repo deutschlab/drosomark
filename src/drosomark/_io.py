@@ -18,6 +18,10 @@ import pandas as pd
 LOCK_SUFFIX = ".lock"
 LOCK_TIMEOUT_S = 30.0
 LOCK_POLL_S = 0.01
+# On Windows a file another program holds open cannot be replaced; the rename is tried again
+# this many times, this far apart, before the error is raised.
+REPLACE_TRIES = 20
+REPLACE_WAIT_S = 0.1
 
 
 def _current_umask() -> int:
@@ -48,10 +52,27 @@ def _atomic_bytes(data: bytes, dest: Path) -> None:
         # mkstemp creates the file readable by its owner only; give it the mode a plain write would.
         mode = (dest.stat().st_mode & 0o7777) if dest.exists() else default_file_mode()
         os.chmod(tmp, mode)
-        os.replace(tmp, dest)
+        _replace(tmp, dest)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+def _replace(src: str, dest: Path) -> None:
+    """`os.replace`. On Windows it is tried again for a while when another program holds `dest`
+    open; elsewhere a PermissionError is a real one and is raised at once."""
+    for i in range(REPLACE_TRIES):
+        try:
+            os.replace(src, dest)
+            return
+        except PermissionError as exc:
+            if os.name != "nt":
+                raise
+            if i == REPLACE_TRIES - 1:
+                raise PermissionError(f"cannot replace {dest}: another program has it open. "
+                                      f"Close any program that has {dest.name} open (a "
+                                      "spreadsheet, an editor), then try again.") from exc
+            time.sleep(REPLACE_WAIT_S)
 
 
 def atomic_csv(df: pd.DataFrame, dest: str | Path) -> None:

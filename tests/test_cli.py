@@ -676,11 +676,21 @@ def test_check_config_refuses_a_missing_file(capsys, tmp_path):
     assert code == 1 and "no settings file" in err
 
 
-def test_check_config_shows_a_settings_warning(capsys, tmp_path):
+def test_check_config_shows_a_settings_warning(capsys, tmp_path, monkeypatch):
+    import warnings
+
+    import drosomark.cli as cli_mod
+    real = cli_mod.load_config
+
+    def warning_load(path):
+        warnings.warn("a setting looks odd", UserWarning, stacklevel=2)
+        return real(path)
+    monkeypatch.setattr(cli_mod, "load_config", warning_load)
     p = tmp_path / "c.yaml"
     p.write_text("audit: {min_audited: 3}\n", encoding="utf-8")
-    code, _, err = run(capsys, "check-config", p)
-    assert code == 0 and err.startswith("warning: audit.min_audited is 3")
+    code, out, err = run(capsys, "check-config", p)
+    assert code == 0 and err.startswith("warning: a setting looks odd")
+    assert "Checkpoints of round 1: a group is clean with none wrong among its first 125" in out
 
 
 # ---------------------------------------------------------------------------------- launchers

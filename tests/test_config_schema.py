@@ -150,11 +150,15 @@ def test_the_default_audit_size_is_the_first_rung_of_the_ladder():
     assert audit_ladder(a["tolerance"], a["conf"])[0] == a["min_audited"]
 
 
-def test_an_audit_size_no_flawless_audit_can_pass_at_warns(tmp_path, recwarn):
-    load_config()
+def test_min_audited_raises_the_first_checkpoint_and_never_lowers_it(tmp_path, recwarn):
+    from drosomark.protocol.review.audit import audit_checkpoints
+    from drosomark.stats.bounds import checkpoints
+    base = checkpoints(0.05, 0.995)
+    assert audit_checkpoints(load_config()) == base == [125, 162, 193]
+    assert audit_checkpoints(load_config(write(tmp_path, "audit: {min_audited: 3}\n"))) == base
+    high = audit_checkpoints(load_config(write(tmp_path, "audit: {min_audited: 150}\n")))
+    assert high == [150, 155, 192], high
     assert not [w for w in recwarn if "min_audited" in str(w.message)]
-    with pytest.warns(UserWarning, match="min_audited is 89.*needs 90 clips"):
-        load_config(write(tmp_path, "audit: {min_audited: 89}\n"))
 
 
 def test_a_class_name_may_have_32_characters_but_not_33():

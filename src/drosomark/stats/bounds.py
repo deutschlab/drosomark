@@ -1,29 +1,27 @@
-"""Exact one-sided bounds on an audited error rate, and the audit sizes they imply.
+"""Exact one-sided bounds on an audited error rate, and the checkpoints a spot-check reads them at.
 
-A group is clean when its exact (Clopper-Pearson) upper limit falls below the tolerance once it
-reaches its pre-registered audit size. With the bound re-checked after every clip, the default
-conf 0.99 gives a false-clean rate of about 5%, not 99% coverage. Requiring every group to pass
-needs no correction for their number; calling one group clean alone is one of G tests.
+A group is judged only at fixed checkpoints: with at most k wrong among its first n_k checked
+clips it is clean at checkpoint k, otherwise it goes on to the next. `checkpoints` places them so
+that the whole rule calls a group clean with probability at most 1 - conf when its true error
+rate equals the tolerance (`false_clean_probability` computes that probability exactly), and so
+that each checkpoint's exact (Clopper-Pearson) bound is below the tolerance. Requiring every
+group to pass needs no correction for their number; calling one group clean alone is one of G
+tests. A spot-check repeated in rounds spends the error across them (`round_alpha`).
 """
 from __future__ import annotations
 
+import functools
 import operator
-from collections.abc import Hashable, Mapping
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
-from scipy.stats import beta
-
-if TYPE_CHECKING:
-    from drosomark.config import Config
+import numpy as np
+from scipy.stats import beta, binom
 
 __all__ = [
-    "GroupBound",
-    "audit_closed",
     "audit_ladder",
+    "checkpoints",
     "clopper_pearson_upper",
-    "group_bounds",
-    "group_bounds_from_config",
+    "false_clean_probability",
+    "round_alpha",
 ]
 
 DEFAULT_MAX_AUDIT_SIZE = 10_000_000
@@ -57,9 +55,9 @@ def audit_ladder(
 ) -> list[int]:
     """Smallest audit sizes whose exact bound falls below ``tol`` with 0, 1, ... ``max_k`` events.
 
-    At ``tol = 0.05`` and ``conf = 0.95`` the ladder is ``[59, 93, 124]``. The first rung is the
-    audit size; later rungs show what each wrong clip costs. Raises ValueError when a rung needs
-    more than ``max_n``.
+    At ``tol = 0.05`` and ``conf = 0.95`` the ladder is ``[59, 93, 124]``. Each rung's bound is
+    below ``tol``, but reading all of them breaks the ``conf`` promise; `checkpoints` places the
+    rungs so it holds. Raises ValueError when a rung needs more than ``max_n``.
     """
     tol = _check_open_unit("tol", tol)
     conf = _check_open_unit("conf", conf)
@@ -83,79 +81,83 @@ def audit_ladder(
     return out
 
 
-@dataclass(frozen=True)
-class GroupBound:
-    """One group's audit result.
+def false_clean_probability(rungs: list[int], p: float) -> float:
+    """The exact chance that the checkpoint rule calls a group clean when each checked clip is
+    wrong with probability `p`, independently.
 
-    ``passed`` needs both ``reached_min`` (the audit reached its size) and ``clean`` (the bound is
-    below the tolerance). A bound read before the audit reaches its size covers less than ``conf``.
+    `rungs[k]` is the audit size of checkpoint k, which allows k wrong clips. The rule stops at
+    the first checkpoint it passes. Computed by binomial recursion over the checkpoints; a count
+    above the last checkpoint's allowance can never pass, so only counts up to it are kept.
     """
+    if not rungs or any(b <= a for a, b in zip(rungs, rungs[1:], strict=False)) or rungs[0] < 1:
+        raise ValueError(f"checkpoints must be rising whole numbers from 1, got {rungs}")
+    p = float(p)
+    if not 0.0 <= p <= 1.0:
+        raise ValueError(f"p must lie in [0, 1]; got {p}")
+    top = len(rungs)
+    dist = np.zeros(top)
+    dist[0] = 1.0          # chance of each wrong count so far, among paths not yet clean
+    total, prev = 0.0, 0
+    for k, n in enumerate(rungs):
+        step = binom.pmf(np.arange(top), n - prev, p)
+        dist = np.convolve(dist, step)[:top]
+        prev = n
+        total += float(dist[:k + 1].sum())
+        dist[:k + 1] = 0.0
+    return total
 
-    n_audited: int
-    n_flagged: int
-    upper: float
-    reached_min: bool
-    clean: bool
 
-    @property
-    def passed(self) -> bool:
-        """Whether the group reached its audit size with a bound below the tolerance."""
-        return self.reached_min and self.clean
-
-
-def group_bounds(
-    audited: Mapping[Hashable, int],
-    flagged: Mapping[Hashable, int],
-    *,
-    conf: float,
-    tol: float,
-    min_audited: int,
-) -> dict[Hashable, GroupBound]:
-    """Exact bound and verdict for each group, in the order of ``audited``.
-
-    ``audited`` maps every group to its audited count; list a group with 0 so it reads as short.
-    ``flagged`` maps groups to their wrong count, 0 when absent. A flagged group missing from
-    ``audited``, or above its audited count, raises ValueError.
-    """
+def round_alpha(conf: float, round_no: int) -> float:
+    """The false-clean chance round `round_no` may spend: (1 - conf) / 2**round_no. Round 1 gets
+    half of 1 - conf and each later round half of the one before, so all rounds together stay
+    within 1 - conf."""
     conf = _check_open_unit("conf", conf)
+    round_no = operator.index(round_no)
+    if round_no < 1:
+        raise ValueError(f"round_no must be at least 1; got {round_no}")
+    return (1.0 - conf) * 2.0 ** -round_no
+
+
+def checkpoints(tol: float, conf: float, max_slips: int = 2, min_first: int = 1,
+                max_n: int = DEFAULT_MAX_AUDIT_SIZE) -> list[int]:
+    """The audit sizes at which a group is judged: checkpoint k allows k wrong clips.
+
+    The chance of a false clean (true rate equal to `tol`) is spent evenly: by checkpoint k the
+    rule has called such a group clean with probability at most (k + 1) / (max_slips + 1) of
+    1 - conf. Each checkpoint is also at least the `audit_ladder` size for its count, so its
+    exact bound is below `tol`, and the first is at least `min_first`. A higher true rate is
+    called clean less often, so 1 - conf bounds every rate at or above `tol`.
+    """
+    return list(_checkpoints(float(tol), float(conf), operator.index(max_slips),
+                             operator.index(min_first), operator.index(max_n)))
+
+
+@functools.lru_cache(maxsize=256)
+def _checkpoints(tol: float, conf: float, max_slips: int, min_first: int,
+                 max_n: int) -> tuple[int, ...]:
     tol = _check_open_unit("tol", tol)
-    min_audited = operator.index(min_audited)
-    if min_audited < 1:
-        raise ValueError(f"min_audited must be at least 1; got {min_audited}")
-    unknown = [g for g in flagged if g not in audited]
-    if unknown:
-        raise ValueError(f"flagged counts for groups with no audited count: {unknown!r}")
-    out: dict[Hashable, GroupBound] = {}
-    for group, n in audited.items():
-        n = operator.index(n)
-        k = operator.index(flagged.get(group, 0))
-        upper = clopper_pearson_upper(k, n, conf)
-        out[group] = GroupBound(
-            n_audited=n,
-            n_flagged=k,
-            upper=upper,
-            reached_min=n >= min_audited,
-            clean=upper < tol,
-        )
-    return out
-
-
-def audit_closed(bounds: Mapping[Hashable, GroupBound]) -> bool:
-    """Whether every group reached its audit size, so per-group results may be shown.
-
-    An empty mapping is not closed: an audit with no groups has measured nothing.
-    """
-    return bool(bounds) and all(b.reached_min for b in bounds.values())
-
-
-def group_bounds_from_config(
-    cfg: Config,
-    audited: Mapping[Hashable, int],
-    flagged: Mapping[Hashable, int],
-) -> dict[Hashable, GroupBound]:
-    """`group_bounds` at the configured ``audit.conf``, ``audit.tolerance`` and
-    ``audit.min_audited``.
-    """
-    a = cfg["audit"]
-    return group_bounds(audited, flagged, conf=float(a["conf"]), tol=float(a["tolerance"]),
-                        min_audited=a["min_audited"])
+    conf = _check_open_unit("conf", conf)
+    max_slips, min_first = operator.index(max_slips), operator.index(min_first)
+    if min_first < 1:
+        raise ValueError(f"min_first must be at least 1; got {min_first}")
+    floor = audit_ladder(tol, conf, max_slips, max_n)
+    alpha = 1.0 - conf
+    rungs: list[int] = []
+    for k in range(max_slips + 1):
+        lo = max(floor[k], min_first, rungs[-1] + 1 if rungs else 1)
+        budget = alpha * (k + 1) / (max_slips + 1)
+        if false_clean_probability(rungs + [lo], tol) > budget:
+            hi = lo
+            while false_clean_probability(rungs + [hi], tol) > budget:
+                lo, hi = hi + 1, hi * 2
+                if hi > max_n:
+                    raise ValueError(f"no checkpoint up to {max_n} keeps the false-clean chance "
+                                     f"at {tol} below {alpha:g}")
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if false_clean_probability(rungs + [mid], tol) > budget:
+                    lo = mid + 1
+                else:
+                    hi = mid
+        rungs.append(lo)
+    return tuple(rungs)

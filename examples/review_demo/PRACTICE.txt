@@ -1,0 +1,1 @@
+This folder is a practice set for the review app. The proposals carry deliberate errors. Review every clip, then compare what review/accepted/ holds with answers.csv: each saved file is named by its clip_key, as in answers.csv, not by the key on screen. Nothing here is sent back.

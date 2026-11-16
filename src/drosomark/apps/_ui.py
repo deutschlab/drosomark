@@ -212,11 +212,14 @@ def _spectrogram(ref: ClipRef, channel: int, key: tuple, _p: SpectrogramSettings
     return _frozen(t), _frozen(f), _frozen(db), colour_limits(db, span_db, below_db)
 
 
-def spectrogram(ref: ClipRef, channel: int, panel: SpectrogramSettings,
-                d: Display) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[float, float]]:
-    """(times, freqs, dB, colour limits) of one channel's panel over the whole clip."""
-    key = _panel_key(panel, d.colour_span_db, d.floor_below_median_db)
-    return _spectrogram(ref, channel, key, panel, d.colour_span_db, d.floor_below_median_db)
+def spectrogram(ref: ClipRef, channel: int, panel: SpectrogramSettings, d: Display,
+                span_db: float | None = None,
+                ) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[float, float]]:
+    """(times, freqs, dB, colour limits) of one channel's panel over the whole clip. `span_db`
+    replaces the display's colour span for this panel."""
+    span = d.colour_span_db if span_db is None else float(span_db)
+    key = _panel_key(panel, span, d.floor_below_median_db)
+    return _spectrogram(ref, channel, key, panel, span, d.floor_below_median_db)
 
 
 @st.cache_data(max_entries=8, show_spinner=False)
@@ -265,11 +268,12 @@ def _spectrogram_png(ref: ClipRef, channel: int, key: tuple, _p: SpectrogramSett
 
 def spectrogram_png(ref: ClipRef, channel: int, panel: SpectrogramSettings, d: Display,
                     lo_s: float, hi_s: float, width_px: int, height_px: int,
-                    title: str) -> bytes | None:
+                    title: str, span_db: float | None = None) -> bytes | None:
     """A spectrogram panel as a PNG, for views too long to draw as chart cells, `height_px` tall
     plus room for its axis labels. None when the view holds fewer than two columns."""
-    key = _panel_key(panel, d.colour_span_db, d.floor_below_median_db)
-    return _spectrogram_png(ref, channel, key, panel, d.colour_span_db, d.floor_below_median_db,
+    span = d.colour_span_db if span_db is None else float(span_db)
+    key = _panel_key(panel, span, d.floor_below_median_db)
+    return _spectrogram_png(ref, channel, key, panel, span, d.floor_below_median_db,
                             round(lo_s, 6), round(hi_s, 6), width_px, height_px + PNG_AXIS_PX,
                             title)
 

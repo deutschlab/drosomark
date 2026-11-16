@@ -78,7 +78,33 @@ assignment:
 # Proposal review and its spot-check.
 # The wide panel uses display.spectrogram.colour_span_db; the narrow interval panel has its own span.
 review:
-  min_decision_gap_s: 1.0
+  min_decision_gap_s: 1.0          # a second decision or verdict this soon after the last is refused
+  click_tolerance_s: 0.002         # a click this close to a mark picks it up; an edge moved less
+                                   # than this leaves an interval the detector's
+  edge_grab_frac: 0.04             # a click this share of the view's width from an interval edge
+                                   # picks the edge up
+  click_max_view_s: 0.25           # marks are edited only in views this wide or narrower
+  sweep_max_view_s: 0.5            # views this wide or narrower count as looking over the clip
+  snap_point_s: 0.0                # 0: an added point sits at the sample clicked. Above 0: it
+                                   # moves to the tallest point-band envelope peak this close
+  exclusive_classes: true          # refuse a point inside another class's interval, and intervals
+                                   # of two classes that overlap
+  prominence_window_s: 0.004       # a proposed point's prominence: its envelope peak this close,
+  prominence_floor_percentile: 10.0   # over this percentile of the clip's envelope
+  break_reminder_min: 45           # suggest a break after this many minutes; 0: never
+  note_column: null                # a candidates.csv column shown under the clip header
+  # A pointer to interval-band energy that no mark covers. It shades where to look and writes
+  # nothing. The band is review.envelope.interval_band_hz, compared with the point band.
+  unmarked_pointer:
+    enabled: false
+    smooth_s: 0.05                 # moving average on the interval-band envelope
+    floor_percentile: 10.0         # the clip's own floor; a steady tone sets it, so only change
+                                   # over time is shaded
+    floor_mult: 2.5                # above this multiple of the floor counts as raised
+    min_run_s: 0.1                 # a raised stretch shorter than this is not shaded
+    edge_trim_s: 0.06              # the filter's start-up at each clip end is never shaded
+    point_pad_s: 0.05              # this much around each point mark is not shaded
+    max_point_over_interval_db: -3.0   # shaded only where the point band is this much weaker
   spectrogram_ceiling_hz: 1000.0   # top of the wide spectrogram panel
   interval_panel_hz: [90.0, 260.0]  # the narrow panel for interval classes, inside that ceiling
   interval_panel_span_db: 30.0     # dB from the bottom to the top of that panel's colour scale
@@ -91,13 +117,26 @@ review:
     butter_n: 4                    # Butterworth order of both band-passes (run forward and back)
     smooth_s: 0.005                # moving-average width of the envelope
 
+# A group is judged only at fixed checkpoints: clean with at most k wrong among its first n_k
+# checked clips, for k = 0 .. max_slips. The checkpoints are placed so that, when each clip is
+# wrong with a chance equal to the tolerance, round r calls a group clean with probability at
+# most (1 - conf) / 2**r, so all rounds together stay within 1 - conf.
 audit:
-  conf: 0.99          # one-sided confidence of the upper bound on the error rate
-  tolerance: 0.05     # an accepted set is clean enough only if that bound is below this
-  min_audited: 90     # per group, before the bound may be used to call a set clean
+  conf: 0.99          # 1 - conf bounds, over all rounds, calling a group at the tolerance clean
+  tolerance: 0.05     # the share of wrong clips a clean group must lie below
+  min_audited: 90     # the first checkpoint is at least this many checked clips per group
+  max_slips: 2        # the last checkpoint allows this many wrong clips; past it, not clean
   n_boot: 5000        # cluster bootstrap resamples
-  seed: 0             # orders the spot-check
+  seed: 0             # orders the spot-check's first round; later rounds derive theirs from it
   review_seed: 42     # orders the review pile and the blinded on-screen keys
   group_column: null  # the column audited separately (e.g. genotype); null: one group
   cluster_column: null   # the column resampled as a block in the bootstrap; null: each clip
-  blind_columns: []   # columns never shown to the reviewer
+  bucket_column: null    # a column whose values each get a spot-check stratum; null: none
+  blind_columns: []   # columns never shown to the reviewer; the bucket column cannot be one
+
+# Training gates, all off by default. A held clip trains once its stratum is clean.
+training:
+  hold_strata: []           # strata whose clips are held, e.g. [absent:sine]; also accepted, rejected
+  hold_rejects: false       # hold rejected clips until the rejected stratum is clean
+  hold_reject_buckets: []   # with hold_rejects, hold only rejects with these bucket values; []: all
+  # Each listed bucket's rejects wait on their own stratum, the rejects of that bucket.

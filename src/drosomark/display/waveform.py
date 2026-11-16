@@ -16,7 +16,7 @@ from drosomark.display.settings import Display, check_rate
 from drosomark.readers.base import whole_rate
 
 __all__ = ["MAD_TO_SIGMA", "band_envelope", "band_pass", "clarity", "crest_factor",
-           "robust_sigma", "survey", "survey_envelope", "y_reference"]
+           "prominence", "robust_sigma", "survey", "survey_envelope", "y_reference"]
 
 # Scales a median absolute deviation to the standard deviation of Gaussian noise.
 MAD_TO_SIGMA = 1.4826
@@ -144,6 +144,32 @@ def band_envelope(x: np.ndarray, fs: int, band_hz: tuple[float, float], order: i
     sos = butter(order, [lo, hi], btype="band", fs=fs, output="sos")
     env = np.abs(hilbert(sosfiltfilt(sos, x, axis=0), axis=0))
     return uniform_filter1d(env, int(smooth_len), axis=0)
+
+
+def prominence(envelope: np.ndarray, samples: np.ndarray, half_len: int,
+               floor_percentile: float) -> np.ndarray:
+    """How far one channel's envelope stands above its own floor at each of `samples`: the
+    largest value within `half_len` samples on either side (both ends included), over the
+    `floor_percentile` percentile of the whole envelope. NaN for every sample when the envelope
+    is empty.
+
+    A low percentile, not the median: in a clip full of song the median is lifted by the song, so
+    the marks would read least prominent where the song is densest. A reading aid only: a loud
+    transient that is not song reads as high.
+    """
+    env = np.asarray(envelope, dtype=np.float64)
+    if env.ndim != 1:
+        raise ValueError(f"prominence takes one channel's envelope, got shape {env.shape}")
+    half_len = max(1, int(half_len))
+    samples = np.asarray(samples, dtype=np.int64)
+    if env.size == 0:
+        return np.full(samples.shape, np.nan)
+    floor = float(np.percentile(env, float(floor_percentile))) + 1e-12
+    out = []
+    for n in samples:
+        seg = env[max(0, n - half_len):n + half_len + 1]
+        out.append(float(seg.max() / floor) if seg.size else float("nan"))
+    return np.asarray(out, dtype=np.float64)
 
 
 def crest_factor(envelope: np.ndarray, fs: int, anchor_s: float,

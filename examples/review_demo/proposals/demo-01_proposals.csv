@@ -1,0 +1,11 @@
+name,start_seconds,stop_seconds,channel
+pulse,0.3,0.3,1
+pulse,0.335,0.335,1
+pulse,0.37,0.37,1
+pulse,0.405,0.405,1
+pulse,0.44,0.44,1
+pulse,0.475,0.475,1
+pulse,0.51,0.51,1
+pulse,0.545,0.545,1
+pulse,0.58,0.58,1
+pulse,0.615,0.615,1

@@ -1,0 +1,17 @@
+# Settings for the review practice set.
+channels:
+  count: 4
+assignment:
+  annotators: [trainee]
+review:
+  unmarked_pointer: {enabled: true}
+# A real project keeps the default audit settings. These are small, so that this set's eight
+# clips are enough for the spot-check to reach a result.
+audit:
+  conf: 0.8
+  tolerance: 0.5
+  min_audited: 3
+  group_column: line
+  cluster_column: rig_day
+  bucket_column: source
+  blind_columns: [line, rig_day]

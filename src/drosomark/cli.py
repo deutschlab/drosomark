@@ -8,12 +8,17 @@ A project is one folder:
     annotations/<id>/         each annotator's marks, one <clip_key>_annotations.csv per clip
     annotations/reviewed.csv  the sign-off ledger, shared by every annotator
 
+A project reviewed from a detector's proposals also holds `candidates.csv` (the clips to review),
+`proposals/<clip_key>_proposals.csv` (written by the detector) and `review/` (written by
+`drosomark review`).
+
 Exit status: 0 done, 1 refused or failed, 2 the command line itself is wrong, 130 stopped with
 Ctrl+C.
 """
 from __future__ import annotations
 
 import argparse
+import csv
 import importlib.util
 import re
 import socket
@@ -46,6 +51,7 @@ from drosomark.protocol.marks import (
 from drosomark.protocol.names import check_annotator_id, check_clip_key
 from drosomark.protocol.queue import QUEUE_COLUMNS, QUEUE_FILE, assigned_clip_keys, read_queue
 from drosomark.protocol.returns import package_return
+from drosomark.protocol.review.candidates import CANDIDATES_FILE
 from drosomark.readers import load_clip, registered_extensions
 
 CONFIG_FILE = "config.yaml"
@@ -106,19 +112,25 @@ def _load(path: Path | None) -> Config:
     return cfg
 
 
-def _annotator(value: str, cfg: Config) -> str:
+def _annotator(value: str, cfg: Config, flag: str = "--annotator") -> str:
     try:
         annotator = check_annotator_id(value)
     except ValueError as exc:
-        raise Refused(f"--annotator: {exc}") from exc
+        raise Refused(f"{flag}: {exc}") from exc
     roster = cfg["assignment"]["annotators"]
     if not roster:
         where = cfg.source or "the packaged defaults"
         raise Refused(f"no annotators are configured in {where}. List the ids allowed to sign off "
                       "under assignment.annotators.")
     if annotator not in roster:
-        raise Refused(f"unknown annotator {annotator!r}; the roster is {sorted(roster)}.")
+        raise Refused(unknown_id(flag.lstrip("-"), annotator, roster))
     return annotator
+
+
+def unknown_id(role: str, given: str, roster: Sequence[str]) -> str:
+    """The refusal for an id not in the roster."""
+    return (f"unknown {role} {given!r}. Allowed ids (assignment.annotators): "
+            f"{', '.join(roster)}. Check --{role}, or add the id to the settings.")
 
 
 def clip_files(project: Path) -> dict[str, Path]:
@@ -247,6 +259,10 @@ def _app_path() -> Path:
     return Path(str(resources.files("drosomark.apps").joinpath("mark.py")))
 
 
+def _review_path() -> Path:
+    return Path(str(resources.files("drosomark.apps").joinpath("review.py")))
+
+
 def free_port(host: str, start: int = 8501, tries: int = 50) -> int:
     """The first port from `start` that `host` can listen on."""
     for port in range(start, start + tries):
@@ -264,6 +280,13 @@ def mark_command(app: Path, project: Path, annotator: str, config: Path | None,
     """The `streamlit run` command that opens the marking app: light theme, no developer menu,
     no usage statistics, no start-up banner, tool prompts or source reloading, listening on
     `host` only."""
+    return app_command(app, project, ["--annotator", annotator], config, port, host)
+
+
+def app_command(app: Path, project: Path, who: list[str], config: Path | None,
+                port: int | None, host: str = DEFAULT_HOST) -> list[str]:
+    """The `streamlit run` command for an app, with the launch settings of `mark_command` and
+    `who` (such as `["--reviewer", "r1"]`) passed to the app."""
     cmd = [sys.executable, "-m", "streamlit", "run", str(app),
            "--theme.base", "light",
            "--client.toolbarMode", "viewer",
@@ -273,7 +296,7 @@ def mark_command(app: Path, project: Path, annotator: str, config: Path | None,
            "--server.address", host]
     if port is not None:
         cmd += ["--server.port", str(port)]
-    cmd += ["--", "--dir", str(project), "--annotator", annotator]
+    cmd += ["--", "--dir", str(project), *who]
     if config is not None:
         cmd += ["--config", str(config.resolve())]
     return cmd
@@ -287,10 +310,7 @@ def cmd_mark(args: argparse.Namespace) -> int:
     if not (project / QUEUE_FILE).is_file():
         raise Refused(f"{project} has no {QUEUE_FILE}, so there is nothing to mark. Create a "
                       f"project with `drosomark init`.")
-    for module in ("streamlit", "altair", "matplotlib"):
-        if importlib.util.find_spec(module) is None:
-            raise Refused(f"the marking app needs {module}, which is not installed for "
-                          f"{sys.executable}. Install it with: {APP_EXTRA}")
+    _check_app_modules("the marking app")
     app = _app_path()
     if not app.is_file():
         raise Refused(f"this drosomark install has no marking app at {app}.")
@@ -302,6 +322,121 @@ def cmd_mark(args: argparse.Namespace) -> int:
         return subprocess.run(cmd, check=False).returncode
     except KeyboardInterrupt:
         return EXIT_INTERRUPTED
+
+
+def _check_app_modules(what: str) -> None:
+    for module in ("streamlit", "altair", "matplotlib"):
+        if importlib.util.find_spec(module) is None:
+            raise Refused(f"{what} needs {module}, which is not installed for "
+                          f"{sys.executable}. Install it with: {APP_EXTRA}")
+
+
+# ----------------------------------------------------------------------------------- review
+
+def _review_dir(path: str | Path) -> Path:
+    d = Path(path).expanduser()
+    if not d.is_dir():
+        raise Refused(f"{d} is not a folder. --dir is the folder holding {CLIPS_DIR}/, "
+                      f"{CANDIDATES_FILE} and proposals/.")
+    return d.resolve()
+
+
+def cmd_review(args: argparse.Namespace) -> int:
+    project = _review_dir(args.dir)
+    path = config_path(args.config, project)
+    cfg = _load(path)
+    reviewer = _annotator(args.reviewer, cfg, "--reviewer")
+    if not (project / CANDIDATES_FILE).is_file():
+        raise Refused(f"{project} has no {CANDIDATES_FILE}, so there is nothing to review. It "
+                      "lists the clips to review, one clip_key per row.")
+    _check_app_modules("the review app")
+    app = _review_path()
+    if not app.is_file():
+        raise Refused(f"this drosomark install has no review app at {app}.")
+    port = args.port if args.port is not None else free_port(args.host)
+    cmd = app_command(app, project, ["--reviewer", reviewer], path, port, args.host)
+    print(f"Reviewing as {reviewer}. Open http://{args.host}:{port} if no browser window opens.\n"
+          "Leave this window open while you review. Press Ctrl+C here to stop.", flush=True)
+    try:
+        return subprocess.run(cmd, check=False).returncode
+    except KeyboardInterrupt:
+        return EXIT_INTERRUPTED
+
+
+def audit_report_lines(cfg: Config, project: Path, show_groups: bool = False) -> list[str]:
+    """The spot-check of every stratum and what trains, as lines of text.
+
+    By default it follows the review app's rule: no group is named while any group is short of
+    its first checkpoint, and a group column listed in `audit.blind_columns` is named `group 1`,
+    `group 2`, ... `show_groups` names every group and shows each one's result throughout.
+    """
+    from drosomark.protocol.review.audit import report_lines
+    from drosomark.protocol.review.training import STATUS_WORDS
+
+    rp, rs = _open_review(cfg, project)
+    out = [f"review of {project}: {len(rp.cands.keys)} candidate(s), {len(rs.decisions)} with a "
+           f"live decision, {len(rs.verdicts)} with a live spot-check verdict"]
+    if rs.stale_decisions or rs.stale_verdicts:
+        out.append(f"ignored as stale: {rs.stale_decisions} decision(s) and {rs.stale_verdicts} "
+                   "verdict(s) made on files that have since changed")
+    name = rp.group_name(reveal=show_groups)
+    for stratum in rp.strata():
+        rep = rp.report(stratum, rs)
+        if not rep.n_pool:
+            continue
+        out.append("")
+        out += report_lines(rep, name, reveal_open=show_groups)
+    table = rp.training_table(rs)
+    counts = table["status"].value_counts()
+    out.append("")
+    out.append("training: " + ", ".join(f"{int(counts.get(s, 0))} {w}"
+                                        for s, w in STATUS_WORDS.items()))
+    out.append(f"{int(table['trains'].sum())} clip(s) train (accepted and negative).")
+    out += rp.gate_lines(rs)
+    return out
+
+
+def _open_review(cfg: Config, project: Path):
+    """The review project in `project` and its live state, refused as Refused."""
+    from drosomark.protocol.review.project import ReviewProject
+
+    try:
+        rp = ReviewProject.open(cfg, project, clip_files(project))
+        return rp, rp.state()
+    except (OSError, ValueError) as exc:
+        raise Refused(str(exc)) from exc
+
+
+def _candidates_listed(project: Path, what: str) -> bool:
+    """Whether `candidates.csv` lists any clip; refused when there is no such file."""
+    path = project / CANDIDATES_FILE
+    if not path.is_file():
+        raise Refused(f"{project} has no {CANDIDATES_FILE}, so there is no review to {what}.")
+    with path.open(encoding="utf-8") as f:
+        return sum(1 for line in f if line.strip()) > 1
+
+
+def cmd_audit_report(args: argparse.Namespace) -> int:
+    project = _review_dir(args.dir)
+    cfg = _load(config_path(args.config, project))
+    if not _candidates_listed(project, "report on"):
+        print(f"{CANDIDATES_FILE} lists no clip, so there is nothing to report yet.")
+        return EXIT_OK
+    print("\n".join(audit_report_lines(cfg, project, args.show_groups)))
+    return EXIT_OK
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    project = _review_dir(args.dir)
+    cfg = _load(config_path(args.config, project))
+    if not _candidates_listed(project, "export"):
+        raise Refused(f"{CANDIDATES_FILE} lists no clip, so there is nothing to export.")
+    rp, rs = _open_review(cfg, project)
+    manifest = rp.export_training(Path(args.out).expanduser(), rs)
+    with manifest.open(encoding="utf-8", newline="") as f:
+        n = sum(1 for _ in csv.reader(f)) - 1
+    print(f"exported {n} clip(s) that train to {manifest.parent}, listed in {manifest.name}.")
+    return EXIT_OK
 
 
 # --------------------------------------------------------------------------------- sign-off
@@ -508,6 +643,14 @@ def _settings_lines(cfg: Config) -> list[str]:
     rule = a["rule"] + (f", coverage annotator {a['coverage_annotator']}"
                         if a["coverage_annotator"] else "")
     out.append(f"assignment: {rule}")
+    from drosomark.protocol.review.audit import audit_checkpoints, checkpoint_rule
+    from drosomark.stats.bounds import false_clean_probability
+
+    au_ = cfg["audit"]
+    rungs = audit_checkpoints(cfg)
+    out.append("spot-check: " + checkpoint_rule(
+        rungs, float(au_["tolerance"]), float(au_["conf"]),
+        false_clean_probability(rungs, float(au_["tolerance"])), 1))
     return out
 
 
@@ -588,7 +731,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     ap = argparse.ArgumentParser(
         prog="drosomark",
-        description="Hand-mark and sign off multichannel Drosophila song clips.",
+        description="Hand-mark, review and sign off multichannel Drosophila song clips.",
         epilog="Run `drosomark <command> --help` for the options of one command.")
     ap.add_argument("--version", action="version", version=f"drosomark {__version__}")
     ap.add_argument("--debug", action="store_true",
@@ -644,6 +787,50 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", metavar="FOLDER",
                    help=f"where to write the zip (default: DIR/{RETURNS_DIR})")
     p.set_defaults(func=cmd_pack)
+
+    p = sub.add_parser("review", parents=[common], help="open the proposal-review app",
+                       description="Open the review app in the browser: decide each candidate "
+                                   "clip from a detector's proposals, and spot-check the "
+                                   "decisions.")
+    p.add_argument("--dir", required=True, metavar="DIR", help="the project folder")
+    p.add_argument("--reviewer", required=True, metavar="ID",
+                   help="who is reviewing; one of assignment.annotators")
+    p.add_argument("--config", metavar="FILE",
+                   help=f"settings file (default: DIR/{CONFIG_FILE} if it exists, else the "
+                        "packaged defaults)")
+    p.add_argument("--port", type=_port, metavar="PORT",
+                   help="local port for the app (default: the first free one from 8501)")
+    p.add_argument("--host", default=DEFAULT_HOST, metavar="ADDRESS",
+                   help=f"address the app listens on (default: {DEFAULT_HOST}, so only this "
+                        "computer can open it; 0.0.0.0 opens it to the network)")
+    p.set_defaults(func=cmd_review)
+
+    p = sub.add_parser("audit-report", parents=[common], help="print the spot-check result",
+                       description="Print each spot-check stratum's current round, its checked "
+                                   "counts, each group's state at its checkpoints with its exact "
+                                   "upper bound (or its exact share, when checked in full), how "
+                                   "many clips train, and the training gates. Writes nothing.")
+    p.add_argument("--dir", required=True, metavar="DIR", help="the project folder")
+    p.add_argument("--config", metavar="FILE",
+                   help=f"settings file (default: DIR/{CONFIG_FILE} if it exists, else the "
+                        "packaged defaults)")
+    p.add_argument("--show-groups", action="store_true",
+                   help="name every group and show each one's result while the check is still "
+                        "open; for whoever runs the project, not for a reviewer still deciding")
+    p.set_defaults(func=cmd_audit_report)
+
+    p = sub.add_parser("export", parents=[common], help="copy the clips that train to a folder",
+                       description="Copy the marks of every clip that trains into an empty "
+                                   "folder, with manifest.csv listing them. The manifest carries "
+                                   "the group, cluster and bucket columns, blind ones included. "
+                                   "All or nothing: a refused export writes nothing.")
+    p.add_argument("--dir", required=True, metavar="DIR", help="the project folder")
+    p.add_argument("--out", required=True, metavar="OUT",
+                   help="the folder to write; it must not exist or be empty")
+    p.add_argument("--config", metavar="FILE",
+                   help=f"settings file (default: DIR/{CONFIG_FILE} if it exists, else the "
+                        "packaged defaults)")
+    p.set_defaults(func=cmd_export)
 
     p = sub.add_parser("check-config", parents=[common], help="validate a settings file",
                        description="Load and validate a settings file and print the effective "

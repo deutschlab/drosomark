@@ -1,0 +1,9 @@
+clip_key,channel,line,rig_day,source
+demo-01,1,L1,rig1-day1,detector
+demo-02,2,L2,rig2-day1,detector
+demo-03,0,L1,rig1-day2,detector
+demo-04,3,L2,rig2-day2,detector
+demo-05,1,L1,rig1-day1,random
+demo-06,2,L2,rig2-day1,random
+demo-07,0,L1,rig1-day2,detector
+demo-08,3,L2,rig2-day2,detector

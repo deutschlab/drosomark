@@ -1,0 +1,578 @@
+"""The spot-check: which decided clips are re-checked, in what order, and the result it reports.
+
+Accepting a clip with the detector's marks is one click, so the accepted set has an error rate,
+and the spot-check measures it: the share of a group's decided clips that would teach something
+wrong. Each stratum is a set of decided clips. Its checks run in rounds, and each round has its
+own seeded random order. A group's order is fixed, and its clips shown, only once every clip of
+the group is decided (Uncertain counts as decided), so the first clips checked are a random sample
+of all the group's decided clips. A clip that enters the stratum after its group's order is
+fixed is not covered by the round; a new round covers it. A verdict counts only in the stratum
+and round it was recorded in, on the decision it judged.
+
+Each group is judged at fixed checkpoints (`stats.bounds.checkpoints`): with at most k wrong
+among the first n_k clips of its order it is clean at checkpoint k, otherwise it goes on to the
+next, and past the last it is not clean. Only an unbroken run of checked clips from the start of
+the order counts, so checking out of order cannot pick the sample. With a cluster column a
+checkpoint passes only when the cluster bootstrap is below the tolerance too. Round r places its
+checkpoints for a false-clean chance of (1 - conf) / 2**r, so all rounds together stay within
+1 - conf (`stats.bounds.round_alpha`).
+
+Counted as wrong: a verdict that found the clip wrong (a slip, which stays counted after the clip
+is decided again), a skip, and a clip decided again after it entered the round's order. A group
+is a census when every clip of the group is decided and every clip of the group in this stratum
+was judged in this round, none skipped: its exact share is shown with no bound, and it is clean
+when that share is below the tolerance. A group whose order is fully checked but is not a census
+is not clean.
+
+Limits: the reviewer re-checks their own decisions, so the bound covers slips, not a systematic
+misreading. It counts clips, not events: a clip with one missed event counts as a clip with no
+song at all.
+"""
+from __future__ import annotations
+
+import hashlib
+import warnings
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from drosomark.config import Config
+from drosomark.protocol.review.candidates import Candidates, seeded_order
+from drosomark.protocol.review.vocabulary import (
+    ACCEPT,
+    REJECT,
+    SKIP,
+    Decision,
+    contaminates,
+)
+from drosomark.schema import LabelSchema
+from drosomark.stats.bootstrap import cluster_bootstrap_quantile
+from drosomark.stats.bounds import (
+    checkpoints,
+    clopper_pearson_upper,
+    false_clean_probability,
+    round_alpha,
+)
+
+ACCEPTED, REJECTED = "accepted", "rejected"
+BUCKET_PREFIX, REJECTED_BUCKET_PREFIX = "bucket:", "rejected:bucket:"
+
+
+@dataclass(frozen=True)
+class Stratum:
+    """One spot-check view. `kind` is the decision it holds (`accept` or `reject`); `absent` and
+    `bucket` narrow it; `first_look` asks what is heard before the marks are shown."""
+
+    key: str
+    label: str
+    kind: str
+    absent: str | None = None
+    bucket: str | None = None
+
+    @property
+    def first_look(self) -> bool:
+        """Asked only where the clips carry different decisions, so a first look can disagree
+        with what was accepted."""
+        return self.kind == ACCEPT and self.absent is None
+
+    def holds(self, decision: Decision, bucket: str | None, schema: LabelSchema) -> bool:
+        if decision.kind != self.kind:
+            return False
+        if self.absent is not None and self.absent not in decision.absent(schema):
+            return False
+        return self.bucket is None or bucket == self.bucket
+
+
+def strata(schema: LabelSchema, buckets: list[str],
+           bucket_names: Mapping[str, str] | None = None,
+           reject_buckets: Iterable[str] = ()) -> list[Stratum]:
+    """The strata: every accepted clip, accepted clips that claim each class absent, accepted
+    clips of each bucket, every rejected clip, and the rejected clips of each bucket in
+    `reject_buckets`. `bucket_names` shows a bucket by another name. A bucket stratum's key holds
+    the bucket value, so a new value never changes another stratum's key."""
+    names = bucket_names or {}
+    out = [Stratum(ACCEPTED, "Accepted clips", ACCEPT)]
+    out += [Stratum(f"absent:{c}", f"Accepted with no {c}", ACCEPT, absent=c)
+            for c in schema.names]
+    out += [Stratum(f"{BUCKET_PREFIX}{b}", f"Accepted, {names.get(b, b)}", ACCEPT, bucket=b)
+            for b in buckets]
+    out.append(Stratum(REJECTED, "Rejected clips: was song missed?", REJECT))
+    out += [Stratum(f"{REJECTED_BUCKET_PREFIX}{b}",
+                    f"Rejected, {names.get(b, b)}: was song missed?", REJECT, bucket=b)
+            for b in reject_buckets]
+    return out
+
+
+def stratum_pool(stratum: Stratum, decisions: Mapping[str, Decision], cands: Candidates,
+                 schema: LabelSchema) -> list[str]:
+    """The decided clips in a stratum, in candidate order."""
+    return [k for k in cands.keys if k in decisions
+            and stratum.holds(decisions[k], cands.bucket_of(k), schema)]
+
+
+def round_seed(seed: int, round_no: int) -> int:
+    """The seed of a round's order: `audit.seed` itself for round 1, a value derived from it and
+    the round number after that."""
+    if round_no == 1:
+        return int(seed)
+    h = hashlib.blake2b(f"{seed}:round:{round_no}".encode(), digest_size=8)
+    return int.from_bytes(h.digest(), "big")
+
+
+def audit_order(pool: Iterable[str], cfg: Config, round_no: int = 1) -> list[str]:
+    """A seeded uniform random order of `pool` for one round, so within each group any start of
+    it is a random sample of the group's clips in `pool`."""
+    return seeded_order(pool, round_seed(int(cfg["audit"]["seed"]), round_no))
+
+
+def round_order(fixed: Sequence[str], pool: Iterable[str], cfg: Config,
+                round_no: int = 1) -> list[str]:
+    """A round's order: the clips already fixed, in place, then the rest of `pool` in the round's
+    seeded order. The project passes as `pool` only the clips of groups whose pile is closed and
+    whose order is not fixed yet."""
+    have = set(fixed)
+    return list(fixed) + audit_order([k for k in pool if k not in have], cfg, round_no)
+
+
+def closed_groups(decisions: Mapping[str, Decision], cands: Candidates) -> set[str]:
+    """The groups whose every candidate has a live decision (Uncertain included)."""
+    out: dict[str, bool] = {}
+    for k in cands.keys:
+        g = cands.group_of(k)
+        out[g] = out.get(g, True) and k in decisions
+    return {g for g, done in out.items() if done}
+
+
+@dataclass(frozen=True)
+class Coverage:
+    """What a round's order leaves out of a stratum. `waiting` are decided clips of groups whose
+    pile is still open, so their order is not fixed yet; `undecided` the candidates still to
+    decide in those groups; `uncovered` the clips that entered the stratum after their group's
+    order was fixed."""
+
+    waiting: int = 0
+    undecided: int = 0
+    uncovered: int = 0
+
+
+SHORT, OPEN, CLEAN, NOT_CLEAN = "short", "open", "clean", "not clean"
+
+
+@dataclass(frozen=True)
+class Pooled:
+    n_audited: int
+    n_flagged: int
+    upper: float
+    boot: float | None
+
+
+@dataclass(frozen=True)
+class GroupAudit:
+    """One group's spot-check in one stratum.
+
+    `run` is the number of clips checked from the start of the group's order with none unchecked
+    between; `counted` is how many of them the result rests on (the checkpoint that decided it,
+    else the whole run), and `flagged` how many of those are wrong. `state` is `short` (before the
+    first checkpoint), `open` (between checkpoints), `clean` or `not clean`. `checkpoint` is the
+    index of the checkpoint that decided the group, or of the next one. `need` is the run the
+    next checkpoint needs, or every clip once the group's pile is closed and it has fewer.
+    `incomplete` marks a group whose order is fully checked but which is not a census, since a
+    clip in it was skipped or decided again without a verdict.
+    """
+
+    n_pool: int
+    n_skipped: int
+    n_checked: int
+    run: int
+    counted: int
+    flagged: int
+    upper: float
+    boot: float | None
+    state: str
+    checkpoint: int | None
+    need: int
+    census: bool = False
+    boot_blocked: bool = False
+    n_redecided: int = 0
+    incomplete: bool = False
+
+    @property
+    def missing(self) -> int:
+        """Unchecked clips before the run reaches `need`."""
+        return max(0, self.need - self.run)
+
+
+@dataclass
+class StratumReport:
+    """A stratum's result in one round: the per-group audits and the pooled count over what they
+    rest on. `counted` maps each clip a result rests on to whether it counts as wrong; `history`
+    maps each earlier round to how many clips its verdicts found wrong; `coverage` what the
+    round's order leaves out. `false_clean` is this round's exact false-clean chance at the
+    tolerance, and `alpha` what the round may spend."""
+
+    stratum: Stratum
+    n_pool: int
+    n_skipped: int
+    n_checked: int
+    n_out_of_order: int
+    pooled: Pooled
+    groups: dict[str, GroupAudit]
+    rungs: list[int]
+    false_clean: float
+    conf: float
+    tolerance: float
+    clustered: bool
+    notes: list[str] = field(default_factory=list)
+    group_notes: list[str] = field(default_factory=list)
+    round_no: int = 1
+    n_redecided: int = 0
+    counted: dict[str, bool] = field(default_factory=dict)
+    history: dict[int, int] = field(default_factory=dict)
+    coverage: Coverage = field(default_factory=Coverage)
+    alpha: float = 0.0
+
+    @property
+    def closed(self) -> bool:
+        """Every group is past its first checkpoint, or fully checked."""
+        return bool(self.groups) and all(g.state != SHORT for g in self.groups.values())
+
+    @property
+    def decided(self) -> bool:
+        """Every group is clean or not clean."""
+        return bool(self.groups) and all(g.state in (CLEAN, NOT_CLEAN)
+                                         for g in self.groups.values())
+
+    @property
+    def passed(self) -> bool:
+        """Every group is clean."""
+        return bool(self.groups) and all(g.state == CLEAN for g in self.groups.values())
+
+    @property
+    def failed(self) -> bool:
+        """A group is not clean, so the stratum cannot pass in this round."""
+        return any(g.state == NOT_CLEAN for g in self.groups.values())
+
+    @property
+    def short(self) -> dict[str, int]:
+        """Groups before their first checkpoint, and how many unchecked clips stand in the way."""
+        return {g: a.missing for g, a in self.groups.items() if a.state == SHORT}
+
+    @property
+    def bootstrap_disagrees(self) -> bool:
+        """A checkpoint passed on the exact count but not on the cluster bootstrap, and the group
+        is not clean: the wrong clips gather in a few clusters."""
+        return any(a.boot_blocked and a.state != CLEAN for a in self.groups.values())
+
+
+def boot_passes(boot: float | None, tol: float) -> bool:
+    """Whether a cluster bootstrap quantile lets a checkpoint pass: none (nothing flagged, or no
+    cluster column), or strictly below the tolerance."""
+    return boot is None or boot < tol
+
+
+def _boot(flags: np.ndarray, clusters: np.ndarray, cfg: Config, notes: list[str],
+          level: float) -> float | None:
+    """The cluster bootstrap quantile at `level`, or None when nothing is flagged: with no flagged
+    clip every resample is 0, which says nothing about precision."""
+    if not flags.any():
+        return None
+    a = cfg["audit"]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        q = cluster_bootstrap_quantile(flags, clusters, int(a["n_boot"]), int(a["seed"]),
+                                       level)
+    for w in caught:
+        note = str(w.message)
+        if note not in notes:
+            notes.append(note)
+    return q
+
+
+def judge_group(seq: list[str], checked: set[str], flagged: Mapping[str, bool], rungs: list[int],
+                conf: float, tol: float, boot: Callable[[list[str]], float | None],
+                n_skipped: int = 0, *, pile_closed: bool = False,
+                judged: set[str] | None = None, n_redecided: int = 0) -> GroupAudit:
+    """Apply the checkpoint rule to one group's order `seq`.
+
+    `boot(keys)` gives the cluster bootstrap quantile over those clips, or None. `pile_closed`
+    says every clip of the group is decided; `judged` holds the clips a verdict judged, skips and
+    clips decided again without a verdict left out (default: `checked`). A census needs both.
+    """
+    run = 0
+    while run < len(seq) and seq[run] in checked:
+        run += 1
+    flags = [bool(flagged.get(k, False)) for k in seq[:run]]
+    n_checked = sum(k in checked for k in seq)
+    judged = checked if judged is None else judged
+    blocked = False
+
+    def audit(state: str, counted: int, cp: int | None, need: int, census: bool = False,
+              b: float | None = None, incomplete: bool = False) -> GroupAudit:
+        f = sum(flags[:counted])
+        return GroupAudit(n_pool=len(seq), n_skipped=n_skipped, n_checked=n_checked, run=run,
+                          counted=counted, flagged=f, upper=clopper_pearson_upper(f, counted, conf),
+                          boot=b, state=state, checkpoint=cp, need=need, census=census,
+                          boot_blocked=blocked, n_redecided=n_redecided, incomplete=incomplete)
+
+    for k, n in enumerate(rungs):
+        if n > run:
+            break
+        if sum(flags[:n]) <= k:
+            b = boot(seq[:n])
+            if boot_passes(b, tol):
+                return audit(CLEAN, n, k, n, b=b)
+            blocked = True
+    else:
+        return audit(NOT_CLEAN, rungs[-1], len(rungs) - 1, rungs[-1], b=boot(seq[:rungs[-1]]))
+    nxt = next(k for k, n in enumerate(rungs) if n > run)
+    if pile_closed and run == len(seq):
+        b = boot(seq) if run else None
+        if run and all(k in judged for k in seq):
+            rate_ok = sum(flags) / run < tol
+            return audit(CLEAN if rate_ok else NOT_CLEAN, run, None, run, census=True, b=b)
+        return audit(NOT_CLEAN, run, None, run, b=b, incomplete=True)
+    need = min(rungs[nxt], len(seq)) if pile_closed else rungs[nxt]
+    return audit(SHORT if nxt == 0 else OPEN, run, nxt, need,
+                 b=boot(seq[:run]) if run else None)
+
+
+def stratum_report(cfg: Config, stratum: Stratum, order: list[str], verdicts: Mapping[str, str],
+                   decisions: Mapping[str, Decision], cands: Candidates,
+                   slips: Iterable[str] = (), *, skips: Iterable[str] = (),
+                   redecided: Iterable[str] = (), round_no: int = 1,
+                   history: Mapping[int, int] | None = None,
+                   coverage: Coverage | None = None) -> StratumReport:
+    """The checkpoint rule per group, and a pooled count, over one round of a stratum.
+
+    `order` is the round's order. `verdicts` holds the live verdicts recorded from this stratum
+    in this round on each clip's live decision; `slips` the clips such a verdict found wrong on
+    any decision; `skips` the clips skipped in this round; `redecided` the clips decided again
+    after they entered the round's order. A clip is checked when any of these holds one, and it
+    counts as wrong unless its only record is a live verdict that finds it right. The checkpoints
+    and the cluster bootstrap use the round's own level, 1 - `round_alpha`.
+    """
+    a = cfg["audit"]
+    conf, tol = float(a["conf"]), float(a["tolerance"])
+    rungs = audit_checkpoints(cfg, round_no)
+    level = 1.0 - round_alpha(conf, round_no)
+    slips, redecided, skips = set(slips), set(redecided), set(skips)
+    skipped = {k for k in order if k in skips or verdicts.get(k) == SKIP}
+    checked = {k for k in order
+               if k in verdicts or k in slips or k in skipped or k in redecided}
+    flagged = {k: (k in slips or k in skipped or k in redecided
+                   or contaminates(verdicts[k], decisions[k]))
+               for k in checked}
+    judged = {k for k in checked if k in slips
+              or (k in verdicts and verdicts[k] != SKIP and k not in skipped
+                  and k not in redecided)}
+    with_clusters = cands.cluster_column is not None
+    group_notes: list[str] = []
+
+    def boot(keys: list[str]) -> float | None:
+        if not with_clusters or not keys:
+            return None
+        return _boot(np.array([flagged.get(k, False) for k in keys]),
+                     np.array([cands.cluster_of(k) for k in keys]), cfg, group_notes, level)
+
+    names = sorted({cands.group_of(k) for k in order})
+    seqs = {g: [k for k in order if cands.group_of(k) == g] for g in names}
+    done = closed_groups(decisions, cands)
+    closed = {g: g in done for g in names}
+    groups = {g: judge_group(seq, checked, flagged, rungs, conf, tol, boot,
+                             sum(k in skipped for k in seq), pile_closed=closed[g],
+                             judged=judged, n_redecided=sum(k in redecided for k in seq))
+              for g, seq in seqs.items()}
+    counted = {k: flagged[k] for g, seq in seqs.items() for k in seq[:groups[g].counted]}
+    n, c = len(counted), sum(counted.values())
+    notes: list[str] = []
+    pooled = Pooled(n, c, clopper_pearson_upper(c, n, conf),
+                    _boot(np.array(list(counted.values())),
+                          np.array([cands.cluster_of(k) for k in counted]), cfg, notes,
+                          level)
+                    if with_clusters and counted else None)
+    out_of_order = sum(ga.n_checked - ga.run for ga in groups.values())
+    return StratumReport(stratum=stratum, n_pool=len(order), n_skipped=len(skipped),
+                         n_checked=len(checked), n_out_of_order=out_of_order, pooled=pooled,
+                         groups=groups, rungs=rungs,
+                         false_clean=false_clean_probability(rungs, tol), conf=conf,
+                         tolerance=tol, clustered=with_clusters, notes=notes,
+                         group_notes=group_notes, round_no=round_no,
+                         n_redecided=sum(k in redecided for k in order), counted=counted,
+                         history=dict(history or {}), coverage=coverage or Coverage(),
+                         alpha=round_alpha(conf, round_no))
+
+
+def audit_checkpoints(cfg: Config, round_no: int = 1) -> list[int]:
+    """Round `round_no`'s checkpoints: `audit.max_slips + 1` of them, the first at least
+    `audit.min_audited`, placed for a false-clean chance of at most `round_alpha`."""
+    a = cfg["audit"]
+    alpha = round_alpha(float(a["conf"]), round_no)
+    return checkpoints(float(a["tolerance"]), 1.0 - alpha, int(a["max_slips"]),
+                       int(a["min_audited"]))
+
+
+def _pct(x: float) -> str:
+    return f"{x * 100:.1f}%"
+
+
+def _allow(k: int) -> str:
+    return "none wrong" if k == 0 else f"at most {k} wrong"
+
+
+def _pct3(x: float) -> str:
+    return f"{x * 100:.3g}%"
+
+
+def checkpoint_rule(rungs: list[int], tol: float, conf: float, false_clean: float,
+                    round_no: int = 1) -> str:
+    """The checkpoint rule of round `round_no` in one sentence."""
+    parts = [f"{_allow(k)} among its first {n}" for k, n in enumerate(rungs)]
+    listed = parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + f", or {parts[-1]}"
+    return (f"Checkpoints of round {round_no}: a group is clean with {listed} checked clips, "
+            "counted from the start of its order; past the last checkpoint it is not clean. When "
+            f"each clip in the order is wrong with a chance equal to the tolerance of {_pct(tol)}, "
+            f"this rule calls the group clean with probability at most {_pct3(false_clean)}, "
+            f"within the {_pct3(round_alpha(conf, round_no))} round {round_no} may spend. Each "
+            "round may spend half of what the round before it could, so all rounds together stay "
+            f"within {(1 - conf) * 100:g}%.")
+
+
+def estimand(clustered: bool) -> str:
+    """What the bound is a bound on."""
+    out = ("The bound is on the share of the group's decided clips that would teach something "
+           "wrong, and covers the clips in the round's order. A group's order is a seeded random "
+           "shuffle, fixed only once every clip of the group is decided, so the first clips "
+           "checked are a random sample of all of them. A clip that enters the stratum after "
+           "its group's order is fixed is not covered; a new round covers it. A group checked "
+           "in full is a census: its exact share, with no bound.")
+    if clustered:
+        out += (" With clusters, a checkpoint also needs the cluster bootstrap below the "
+                "tolerance, so wrong clips gathered in a few clusters block a clean result.")
+    return out
+
+
+def _group_line(name: str, ga: GroupAudit, rungs: list[int], tol: float) -> str:
+    skip = f"; {ga.n_skipped} skipped" if ga.n_skipped else ""
+    again = f"; {ga.n_redecided} decided again" if ga.n_redecided else ""
+    extra = skip + again
+    boot = f"; cluster bootstrap {_pct(ga.boot)}" if ga.boot is not None else ""
+    if ga.census:
+        rate = ga.flagged / ga.counted
+        verdict = ("clean, as it is below" if ga.state == CLEAN
+                   else "not clean, as it is not below")
+        return (f"{name}: all {ga.counted} checked, {ga.flagged} wrong ({_pct(rate)}), the exact "
+                f"share with no bound; {verdict} the tolerance of {_pct(tol)}.")
+    if ga.incomplete:
+        return (f"{name}: every clip in its order is checked, {ga.flagged} of {ga.counted} "
+                f"counted as wrong{extra}. A census needs every clip judged by a verdict, so "
+                "this group is not clean.")
+    head = f"{name}: {ga.flagged} of {ga.counted} wrong"
+    if ga.state == CLEAN:
+        return (f"{head} at the checkpoint of {ga.counted}; upper bound {_pct(ga.upper)}{boot}"
+                f"{extra}; clean.")
+    if ga.state == NOT_CLEAN:
+        return (f"{head} at the last checkpoint ({ga.counted}); upper bound {_pct(ga.upper)}"
+                f"{boot}{extra}; not clean.")
+    nxt = rungs[ga.checkpoint]
+    goal = (f"the checkpoint at {nxt}" if ga.need == nxt
+            else f"every clip ({ga.need}), as it has fewer than {nxt}")
+    state = "short of" if ga.state == SHORT else "goes on to"
+    return (f"{head} so far; upper bound {_pct(ga.upper)}{boot}{extra}; {state} {goal}, "
+            f"{ga.missing} more to check.")
+
+
+def report_lines(rep: StratumReport, group_name: Callable[[str], str] = str,
+                 reveal_open: bool = False, explain: bool = True) -> list[str]:
+    """The report as plain sentences, for the app and the command line.
+
+    While any group is short of its first checkpoint, only the pooled result is given and no
+    group is named, so an early result cannot steer how the rest are checked; `reveal_open`
+    names them anyway (for the project owner). `explain` adds what the bound covers, which the app
+    already shows in its own box. Once every group is past it, the last line is the
+    verdict.
+    """
+    p, conf = rep.pooled, f"{rep.conf * 100:g}%"
+    out = [f"{rep.stratum.label}, round {rep.round_no}: {rep.n_pool} clip(s), "
+           f"{rep.n_checked} checked, {rep.n_skipped} skipped."]
+    if p.n_audited:
+        line = (f"All groups together: {p.n_flagged} of {p.n_audited} counted as wrong; exact "
+                f"one-sided {conf} upper bound {_pct(p.upper)}")
+        if p.boot is not None:
+            line += f"; cluster bootstrap {(1 - rep.alpha) * 100:g}% quantile {_pct(p.boot)}"
+        out.append(line + ".")
+    else:
+        out.append("Nothing counted yet.")
+    for q, n in sorted(rep.history.items()):
+        out.append(f"Round {q} found {n} clip(s) wrong. That round stays on record and does not "
+                   f"count in round {rep.round_no}.")
+    if rep.n_skipped:
+        out.append(f"{rep.n_skipped} clip(s) skipped, as they could not be shown. A skip counts as "
+                   "wrong, since a clip nobody could judge cannot count as right.")
+    if rep.n_redecided:
+        out.append(f"{rep.n_redecided} clip(s) were decided again after they entered this round's "
+                   "order. Each counts as wrong in this round, as the decision it held was "
+                   "changed.")
+    cov = rep.coverage
+    if cov.undecided:
+        held_back = (f", so {cov.waiting} decided clip(s) here are not in the order yet"
+                     if cov.waiting else "")
+        out.append(f"{cov.undecided} clip(s) are still undecided{held_back}. A group is checked "
+                   "only once all its clips are decided, and checking starts for them when they "
+                   "are all decided. Uncertain counts as decided, but an Uncertain clip does not "
+                   "train.")
+    if cov.uncovered:
+        out.append(f"{cov.uncovered} clip(s) decided after this round's order was fixed are not "
+                   "covered; a new round covers them. Until then they do not train where a "
+                   "training gate holds this stratum.")
+    if rep.n_out_of_order:
+        out.append(f"{rep.n_out_of_order} clip(s) checked out of order do not count until every "
+                   "clip before them in the order is checked.")
+    out += rep.notes
+    short = rep.short
+    if short and not reveal_open:
+        need = rep.rungs[0]
+        out.append(f"{len(short)} of {len(rep.groups)} group(s) still need checks (up to "
+                   f"{max(short.values())} more; a group needs {need} checked clips, or every "
+                   "clip if it has fewer once all its clips are decided). Per-group results stay "
+                   "hidden until then, so an early result cannot steer how the rest are checked.")
+    else:
+        for g, ga in rep.groups.items():
+            out.append(_group_line(group_name(g), ga, rep.rungs, rep.tolerance))
+        out += rep.group_notes
+    if explain:
+        out.append(estimand(rep.clustered))
+    out.append(checkpoint_rule(rep.rungs, rep.tolerance, rep.conf, rep.false_clean,
+                               rep.round_no))
+    if rep.closed:
+        if rep.passed:
+            out.append("Every group passed: at a checkpoint its bound is below the tolerance, or "
+                       "every clip of it is decided and was judged in this round, none skipped, "
+                       "and the share wrong is below the tolerance.")
+        elif rep.decided or rep.failed:
+            out.append(f"At least one group is not clean. The order of round {rep.round_no} "
+                       "never changes, so that result is final for the round. A new round can "
+                       "start once every clip in this round's order has been reopened or decided "
+                       "again in the review pile. A clip found wrong and decided again with the "
+                       "same marks does not train until a later round finds it good.")
+        elif rep.bootstrap_disagrees:
+            out.append("At a checkpoint the exact count passed but the cluster bootstrap did "
+                       "not: the wrong clips gather in a few clusters. The group goes on to its "
+                       "next checkpoint; find what those clusters share.")
+        else:
+            n_open = sum(ga.state == OPEN for ga in rep.groups.values())
+            out.append(f"{n_open} group(s) go on to their next checkpoint: check the next clips "
+                       "in the order.")
+    return out
+
+
+def missed_seconds(counted: Mapping[str, bool],
+                   seconds_of: Callable[[str], float | None]) -> tuple[float, int]:
+    """For rejects: the share of the seconds of the counted clips that lie in a clip counted as
+    wrong, and how many counted clips could not be read (left out of both sums). `counted` is
+    `StratumReport.counted`, so it rests on the same clips as the report."""
+    secs = {k: seconds_of(k) for k in counted}
+    readable = {k: s for k, s in secs.items() if s is not None}
+    total = sum(readable.values())
+    bad = sum(s for k, s in readable.items() if counted[k])
+    return (bad / total if total else float("nan")), len(counted) - len(readable)

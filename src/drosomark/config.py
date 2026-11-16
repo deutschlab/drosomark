@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import copy
 import math
-import warnings
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
@@ -17,7 +16,7 @@ import yaml
 
 from drosomark.protocol.names import check_annotator_id
 from drosomark.schema import LabelSchema
-from drosomark.stats.bounds import audit_ladder
+from drosomark.stats.bounds import checkpoints, round_alpha
 
 # Sections that may hold keys the defaults lack. Elsewhere every key must exist in the defaults.
 _OPEN_SECTIONS: frozenset[str] = frozenset({"assignment.person_of"})
@@ -70,7 +69,7 @@ def _number(value: object) -> bool:
 
 
 def _positive(value: object, where: str) -> float:
-    if not (_number(value) and value > 0):
+    if not (_number(value) and math.isfinite(value) and value > 0):
         raise ValueError(f"{where} must be a positive number, got {value!r}")
     return float(value)
 
@@ -180,6 +179,48 @@ def _validate_review(r: dict[str, Any]) -> None:
         raise ValueError("review.envelope.butter_n must be a positive whole number, got "
                          f"{env['butter_n']!r}")
     _positive(env["smooth_s"], "review.envelope.smooth_s")
+    _positive(r["click_tolerance_s"], "review.click_tolerance_s")
+    f = r["edge_grab_frac"]
+    if not (_number(f) and 0 < f < 0.5):
+        raise ValueError(f"review.edge_grab_frac must lie in (0, 0.5), got {f!r}")
+    _positive(r["click_max_view_s"], "review.click_max_view_s")
+    _positive(r["sweep_max_view_s"], "review.sweep_max_view_s")
+    if not (_number(r["snap_point_s"]) and r["snap_point_s"] >= 0):
+        raise ValueError(f"review.snap_point_s must be a number >= 0, got {r['snap_point_s']!r}")
+    if not isinstance(r["exclusive_classes"], bool):
+        raise ValueError("review.exclusive_classes must be true or false, got "
+                         f"{r['exclusive_classes']!r}")
+    _positive(r["prominence_window_s"], "review.prominence_window_s")
+    _percentile(r["prominence_floor_percentile"], "review.prominence_floor_percentile")
+    b = r["break_reminder_min"]
+    if not (_number(b) and b >= 0):
+        raise ValueError(f"review.break_reminder_min must be a number >= 0, got {b!r}")
+    if r["note_column"] is not None and not (isinstance(r["note_column"], str)
+                                             and r["note_column"]):
+        raise ValueError(f"review.note_column must be a column name or null, got "
+                         f"{r['note_column']!r}")
+    p = r["unmarked_pointer"]
+    if not isinstance(p["enabled"], bool):
+        raise ValueError("review.unmarked_pointer.enabled must be true or false, got "
+                         f"{p['enabled']!r}")
+    for k in ("smooth_s", "floor_mult", "min_run_s"):
+        _positive(p[k], f"review.unmarked_pointer.{k}")
+    _percentile(p["floor_percentile"], "review.unmarked_pointer.floor_percentile")
+    for k in ("edge_trim_s", "point_pad_s"):
+        if not (_number(p[k]) and p[k] >= 0):
+            raise ValueError(f"review.unmarked_pointer.{k} must be a number >= 0, got {p[k]!r}")
+    if not _number(p["max_point_over_interval_db"]):
+        raise ValueError("review.unmarked_pointer.max_point_over_interval_db must be a number, "
+                         f"got {p['max_point_over_interval_db']!r}")
+
+
+def _validate_spans(raw: dict[str, Any]) -> None:
+    r, spans = raw["review"], raw["marking"]["spans_s"]
+    for k in ("click_max_view_s", "sweep_max_view_s"):
+        if r[k] < min(spans):
+            raise ValueError(f"review.{k} is {r[k]:g} s, below the narrowest view width in "
+                             f"marking.spans_s ({min(spans):g} s), so no view would qualify. "
+                             f"Raise it, or add a narrower width to marking.spans_s.")
 
 
 def _validate_assignment(a: dict[str, Any]) -> None:
@@ -240,18 +281,61 @@ def _validate_audit(a: dict[str, Any]) -> None:
     for k in ("seed", "review_seed"):
         if not (_whole(a[k]) and a[k] >= 0):
             raise ValueError(f"audit.{k} must be a whole number >= 0, got {a[k]!r}")
+    if a["seed"] == a["review_seed"]:
+        raise ValueError(f"audit.seed and audit.review_seed are both {a['seed']}, so the "
+                         "spot-check would show each clip under the key the review pile shows "
+                         "and in the same order. Give them different values.")
+    if not (_whole(a["max_slips"]) and a["max_slips"] >= 0):
+        raise ValueError(f"audit.max_slips must be a whole number >= 0, got {a['max_slips']!r}")
     if not (isinstance(a["blind_columns"], list)
             and all(isinstance(c, str) and c for c in a["blind_columns"])):
         raise ValueError("audit.blind_columns must be a list of column names")
-    for k in ("group_column", "cluster_column"):
+    for k in ("group_column", "cluster_column", "bucket_column"):
         if a[k] is not None and not (isinstance(a[k], str) and a[k]):
             raise ValueError(f"audit.{k} must be a column name or null, got {a[k]!r}")
-    need = audit_ladder(float(a["tolerance"]), float(a["conf"]), max_k=0)[0]
-    if a["min_audited"] < need:
-        warnings.warn(f"audit.min_audited is {a['min_audited']}, but even a flawless audit needs "
-                      f"{need} clips for the bound at conf {a['conf']} to fall below tolerance "
-                      f"{a['tolerance']}, so no group can pass before {need}. Set min_audited to "
-                      f"at least {need}.", UserWarning, stacklevel=3)
+    if "clip_key" in a["blind_columns"]:
+        raise ValueError("audit.blind_columns lists clip_key. The screen never shows a clip's "
+                         "key, only a seeded short key, so leave clip_key out of the list.")
+    bucket = a["bucket_column"]
+    if bucket is not None and bucket in a["blind_columns"]:
+        raise ValueError(f"audit.bucket_column {bucket!r} is one of audit.blind_columns. Each "
+                         "bucket gets its own spot-check stratum, which shows the reviewer which "
+                         "bucket a clip is in and its rate, so a bucket column cannot be blind.")
+    if bucket is not None and bucket == a["group_column"]:
+        raise ValueError(f"audit.bucket_column and audit.group_column are both {bucket!r}. Use "
+                         "the column as the group, or as the bucket, not both.")
+    try:
+        checkpoints(float(a["tolerance"]), 1.0 - round_alpha(float(a["conf"]), 1),
+                    a["max_slips"], a["min_audited"])
+    except ValueError as exc:
+        raise ValueError(f"audit: no checkpoints fit these settings: {exc}") from None
+
+
+def _validate_training(raw: dict[str, Any], schema_names: tuple[str, ...]) -> None:
+    t, a = raw["training"], raw["audit"]
+    allowed = ["accepted", "rejected"] + [f"absent:{c}" for c in schema_names]
+    hold = t["hold_strata"]
+    if not (isinstance(hold, list) and all(isinstance(x, str) for x in hold)):
+        raise ValueError(f"training.hold_strata must be a list of strata, got {hold!r}")
+    for x in hold:
+        if x not in allowed:
+            raise ValueError(f"training.hold_strata names {x!r}, which is not a stratum. The "
+                             f"strata are {allowed}.")
+    if not isinstance(t["hold_rejects"], bool):
+        raise ValueError(f"training.hold_rejects must be true or false, got {t['hold_rejects']!r}")
+    if "rejected" in hold and t["hold_rejects"]:
+        raise ValueError("training.hold_strata lists rejected and training.hold_rejects is on: "
+                         "use one of them")
+    b = t["hold_reject_buckets"]
+    if not (isinstance(b, list) and all(isinstance(x, str | int) and not isinstance(x, bool)
+                                        for x in b)):
+        raise ValueError(f"training.hold_reject_buckets must be a list of bucket values, got {b!r}")
+    if b and not t["hold_rejects"]:
+        raise ValueError("training.hold_reject_buckets is set but training.hold_rejects is off, "
+                         "so it would hold nothing")
+    if b and a["bucket_column"] is None:
+        raise ValueError("training.hold_reject_buckets needs audit.bucket_column: the bucket "
+                         "values come from that column")
 
 
 def _validate(raw: dict[str, Any]) -> None:
@@ -273,8 +357,13 @@ def _validate(raw: dict[str, Any]) -> None:
     _validate_views(raw)
     _validate_app(raw)
     _validate_review(raw["review"])
+    _validate_spans(raw)
     _validate_assignment(raw["assignment"])
     _validate_audit(raw["audit"])
+    note = raw["review"]["note_column"]
+    if note is not None and note in raw["audit"]["blind_columns"]:
+        raise ValueError(f"review.note_column {note!r} is one of audit.blind_columns, so it would "
+                         "show the reviewer a column they must not see")
 
 
 def load_config(path: str | Path | None = None) -> Config:
@@ -290,6 +379,7 @@ def load_config(path: str | Path | None = None) -> Config:
     _validate(raw)
     schema = LabelSchema.from_config(raw["classes"])
     _validate_strip(schema, raw["marking"]["context_strip_s"])
+    _validate_training(raw, schema.names)
     return Config(raw=raw, schema=schema, source=source)
 
 

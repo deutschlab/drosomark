@@ -710,3 +710,55 @@ def test_reading_through_the_config_requires_a_stamp_when_a_convention_is_set(le
     write_ledger(ledger, [row(convention_version="", convention_sha256="")])
     with pytest.raises(ValueError, match="no convention stamp"):
         read_ledger_from_config(cfg, ledger)
+
+
+def test_a_file_held_open_elsewhere_is_replaced_once_it_is_free(tmp_path, monkeypatch):
+    """On Windows, os.replace fails while another program holds the file; the rename waits a
+    little and goes through once the file is free."""
+    import os
+
+    from drosomark import _io
+    calls = []
+    real = os.replace
+    src, dest = tmp_path / "new.tmp", tmp_path / "decisions.csv"
+    src.write_text("x\n")
+
+    def busy(a, b):
+        calls.append(b)
+        if len(calls) < 3:
+            raise PermissionError("in use")
+        return real(a, b)
+    monkeypatch.setattr(_io.os, "replace", busy)
+    monkeypatch.setattr(_io, "REPLACE_WAIT_S", 0.0)
+    monkeypatch.setattr(_io.os, "name", "nt")
+    _io._replace(str(src), dest)
+    monkeypatch.undo()
+    assert dest.read_text() == "x\n" and len(calls) == 3
+
+
+def test_a_file_that_stays_held_says_which_file_to_close(tmp_path, monkeypatch):
+    """On Windows."""
+    from drosomark import _io
+
+    def busy(a, b):
+        raise PermissionError("in use")
+    dest = tmp_path / "decisions.csv"
+    monkeypatch.setattr(_io.os, "replace", busy)
+    monkeypatch.setattr(_io, "REPLACE_WAIT_S", 0.0)
+    monkeypatch.setattr(_io.os, "name", "nt")
+    with pytest.raises(PermissionError, match="Close any program that has decisions.csv open") \
+            as caught:
+        _io._replace(str(tmp_path / "new.tmp"), dest)
+    monkeypatch.undo()
+    assert isinstance(caught.value.__cause__, PermissionError)
+
+
+def test_a_refused_replace_leaves_no_temporary_file(tmp_path, monkeypatch):
+    from drosomark import _io
+
+    def busy(a, b):
+        raise PermissionError("in use")
+    monkeypatch.setattr(_io.os, "replace", busy)
+    with pytest.raises(PermissionError, match="in use"):
+        _io.atomic_text("x\n", tmp_path / "decisions.csv")
+    assert list(tmp_path.iterdir()) == []

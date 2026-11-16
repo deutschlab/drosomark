@@ -1,4 +1,4 @@
-"""The exact one-sided bound, the audit-size ladder and the per-group call."""
+"""The exact one-sided bound and the audit-size ladder."""
 import math
 from itertools import pairwise
 
@@ -7,11 +7,8 @@ import pytest
 from scipy.stats import beta, binom
 
 from drosomark.stats.bounds import (
-    GroupBound,
-    audit_closed,
     audit_ladder,
     clopper_pearson_upper,
-    group_bounds,
 )
 
 # Reference values computed independently for these inputs. They pin the numbers, so any change
@@ -171,84 +168,10 @@ def test_the_ladder_refuses_a_negative_event_count():
         audit_ladder(0.05, 0.95, max_k=-1)
 
 
-# ------------------------------------------------------------------ group_bounds
-
-
-def test_each_group_gets_its_own_bound_and_call():
-    res = group_bounds(
-        {"a": 90, "b": 90, "c": 40, "d": 0},
-        {"b": 1, "c": 0},
-        conf=0.99,
-        tol=0.05,
-        min_audited=90,
-    )
-    assert list(res) == ["a", "b", "c", "d"]
-    assert res["a"] == GroupBound(90, 0, clopper_pearson_upper(0, 90, 0.99), True, True)
-    assert res["a"].passed
-    assert res["b"].reached_min and not res["b"].clean and not res["b"].passed
-    assert res["b"].n_flagged == 1 and res["b"].upper == clopper_pearson_upper(1, 90, 0.99)
-    assert not res["c"].reached_min and not res["c"].passed
-    assert res["d"] == GroupBound(0, 0, 1.0, False, False)
-
-
-def test_a_group_passes_at_its_ladder_size_and_not_one_clip_before():
-    need0, need1 = audit_ladder(0.05, 0.99)[:2]
-
-    def passed(n, k):
-        return group_bounds({"g": n}, {"g": k}, conf=0.99, tol=0.05, min_audited=need0)["g"].passed
-
-    assert passed(need0, 0) and not passed(need0 - 1, 0)
-    assert passed(need1, 1) and not passed(need1 - 1, 1)
-
-
-def test_a_small_clean_looking_group_is_not_passed():
-    """A group whose bound is below tolerance before its audit size does not pass."""
-    res = group_bounds({"g": 300}, {}, conf=0.95, tol=0.05, min_audited=400)["g"]
-    assert res.clean and not res.reached_min and not res.passed
-
-
-def test_group_labels_can_be_any_hashable():
-    res = group_bounds({1: 10, ("x", 2): 5}, {1: 2}, conf=0.95, tol=0.5, min_audited=5)
-    assert res[1].n_flagged == 2 and res[("x", 2)].n_flagged == 0
-
-
-def test_flagged_counts_for_an_unlisted_group_are_refused():
-    with pytest.raises(ValueError, match="no audited count"):
-        group_bounds({"a": 10}, {"b": 1}, conf=0.95, tol=0.05, min_audited=5)
-
-
-def test_more_flagged_than_audited_is_refused():
-    with pytest.raises(ValueError, match="0 <= k <= n"):
-        group_bounds({"a": 3}, {"a": 4}, conf=0.95, tol=0.05, min_audited=1)
-
-
-@pytest.mark.parametrize(
-    "kw",
-    [
-        {"conf": 1.0, "tol": 0.05, "min_audited": 5},
-        {"conf": 0.95, "tol": 0.0, "min_audited": 5},
-        {"conf": 0.95, "tol": 0.05, "min_audited": 0},
-    ],
-)
-def test_bad_settings_are_refused(kw):
-    with pytest.raises(ValueError):
-        group_bounds({"a": 10}, {}, **kw)
-
-
-def test_the_audit_closes_only_when_every_group_reached_its_size():
-    def kw(n_a, n_b):
-        return group_bounds({"a": n_a, "b": n_b}, {}, conf=0.95, tol=0.05, min_audited=59)
-
-    assert audit_closed(kw(59, 60))
-    assert not audit_closed(kw(59, 58))
-    assert not audit_closed({})
-
-
-def test_a_bound_equal_to_the_tolerance_is_not_clean():
-    """Clean means strictly below: at 0 of 1 the 95% bound is exactly 0.95."""
+def test_a_bound_equal_to_the_tolerance_is_exactly_reached():
+    """At 0 of 1 the 95% bound is exactly 0.95, so a rule that needs it strictly below 0.95
+    does not pass."""
     assert clopper_pearson_upper(0, 1, 0.95) == 0.95
-    res = group_bounds({"g": 1}, {}, conf=0.95, tol=0.95, min_audited=1)["g"]
-    assert not res.clean and not res.passed
 
 
 def test_the_confidence_level_must_be_given():
@@ -282,17 +205,3 @@ def test_rechecking_after_every_clip_keeps_the_false_clean_rate_near_five_percen
     assert _false_clean_rate(0.05, 0.99, 0.05, 90, 800) == pytest.approx(0.0542, abs=5e-4)
     assert _false_clean_rate(0.05, 0.95, 0.05, 90, 800) == pytest.approx(0.1998, abs=5e-4)
     assert _false_clean_rate(0.05, 0.99, 0.05, 90, 90) == pytest.approx(0.0099, abs=5e-4)
-
-
-def test_the_config_verdict_uses_the_configured_settings(tmp_path):
-    from drosomark.config import load_config
-    from drosomark.stats.bounds import group_bounds_from_config
-
-    cfg = load_config()
-    got = group_bounds_from_config(cfg, {"A": 90, "B": 89}, {})
-    assert got["A"].passed and not got["B"].reached_min
-    assert got["A"].upper == clopper_pearson_upper(0, 90, 0.99)
-    p = tmp_path / "p.yaml"
-    p.write_text("audit: {conf: 0.95, min_audited: 59}\n", encoding="utf-8")
-    got = group_bounds_from_config(load_config(p), {"A": 59}, {})
-    assert got["A"].passed and got["A"].upper == clopper_pearson_upper(0, 59, 0.95)

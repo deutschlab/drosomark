@@ -12,3 +12,4 @@ dist/
 *.csv.lock
 examples/practice/annotations/
 examples/practice/returns/
+examples/review_demo/review/
