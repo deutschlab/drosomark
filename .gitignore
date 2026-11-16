@@ -10,3 +10,5 @@ dist/
 ._*
 *.tmp
 *.csv.lock
+examples/practice/annotations/
+examples/practice/returns/

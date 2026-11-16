@@ -1,0 +1,1 @@
+This folder is a practice set. Mark it, sign each clip off, then compare your marks with answers.csv. Nothing here is sent back.

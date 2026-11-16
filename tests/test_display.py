@@ -301,7 +301,8 @@ def test_a_view_span_or_context_strip_under_one_sample_is_refused(tmp_path):
     cfg = cfg_with(tmp_path, "marking: {spans_s: [1.0, 0.00001]}\n")
     with pytest.raises(ValueError, match="spans_s entry 1e-05 s is under one sample"):
         resolve_display(cfg, 10_000)
-    cfg = cfg_with(tmp_path, "marking: {context_strip_s: 0.00001}\n")
+    cfg = cfg_with(tmp_path, "marking: {context_strip_s: 0.00001}\nclasses: [{name: sine, kind: "
+                             "interval, hotkey: S, span_s: 0.125, colour: '#009e73'}]\n")
     with pytest.raises(ValueError, match="context_strip_s 1e-05 s is under one sample"):
         resolve_display(cfg, 10_000)
 

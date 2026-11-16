@@ -1,0 +1,7 @@
+# Settings for the practice set.
+channels:
+  count: 4
+convention:
+  path: convention.md
+assignment:
+  annotators: [trainee]

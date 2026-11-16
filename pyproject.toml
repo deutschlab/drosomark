@@ -15,6 +15,9 @@ dependencies = [
     "pyyaml>=6.0",
 ]
 
+[project.scripts]
+drosomark = "drosomark.cli:main"
+
 [project.optional-dependencies]
 app = ["streamlit>=1.56", "altair>=5.0", "matplotlib>=3.8"]
 hdf5 = ["h5py>=3.10"]

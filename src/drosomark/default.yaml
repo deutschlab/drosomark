@@ -2,14 +2,15 @@
 # Copy this file, change what differs for your rig, and pass it with --config.
 
 # What can be marked. A point is one sample (a pulse); an interval has a start and a stop (a sine bout).
-# `span_s` is the fixed view width while marking that class.
+# `span_s` is the fixed view width while marking that class; for a point class it must be shorter
+# than marking.context_strip_s. The colours are from a colour-blind-safe palette.
 classes:
-  - {name: pulse, kind: point,    hotkey: P, span_s: 0.03125, colour: "#d62728"}
-  - {name: sine,  kind: interval, hotkey: S, span_s: 0.125,   colour: "#2ca02c"}
+  - {name: pulse, kind: point,    hotkey: P, span_s: 0.03125, colour: "#d55e00"}
+  - {name: sine,  kind: interval, hotkey: S, span_s: 0.125,   colour: "#009e73"}
 
 channels:
   count: null          # null: read from each clip. A number: refuse clips with any other count.
-  names: null          # null: "mic 0", "mic 1", ... A list: one name per channel.
+  names: null          # null: "channel 0", "channel 1", ... A list: one name per channel.
 
 mains_fundamental_hz: 50.0   # spectrogram ticks and the review app's mains guide lines use its multiples
 
@@ -27,6 +28,10 @@ marking:
   audio_max_rate_hz: 96000     # faster clips are resampled to this rate to play; the pitch is kept
   view_y_percentile: 99.9      # the view's half-height: this percentile of |x| over the clip
   view_max_raw_samples: 2400   # above this many samples a view draws min/max columns instead
+  marks_list_max: 40           # point marks per page of the marks list
+  tool_manifest: null          # a sha256sum file of the tool's files; the app refuses to start
+                               # when the installed files differ. A relative path is taken from
+                               # the folder of the settings file that sets it.
 
 # The survey of every channel over the whole clip: min and max per column, in units of each
 # channel's robust noise, clipped at +-clip_sigma.
@@ -48,9 +53,12 @@ display:
     interval: {window_s: 0.08,   overlap_frac: 0.875, fmin_hz: 30.0, fmax_hz: 270.0}
     colour_span_db: 35.0          # dB from the bottom to the top of the colour scale
     floor_below_median_db: 10.0   # the bottom sits this far below the clip's median for that panel
+  max_chart_cells: 8000           # a spectrogram with more cells in view is drawn as an image
   chart_width_px: 850
-  survey_height_px: 270
-  context_strip_height_px: 110
+  view_height_px: 170
+  spectrogram_height_px: 75
+  survey_height_px: 220
+  context_strip_height_px: 80
 
 # The written marking rules. Every sign-off records the version line and the file's sha256.
 convention:

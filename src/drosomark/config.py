@@ -104,6 +104,20 @@ def _validate_display(d: dict[str, Any]) -> None:
         _band([sp["fmin_hz"], sp["fmax_hz"]], f"{where} [fmin_hz, fmax_hz]")
 
 
+def _validate_app(raw: dict[str, Any]) -> None:
+    d, m = raw["display"], raw["marking"]
+    for k in ("max_chart_cells", "chart_width_px", "view_height_px", "spectrogram_height_px",
+              "survey_height_px", "context_strip_height_px"):
+        if not (_whole(d[k]) and d[k] > 0):
+            raise ValueError(f"display.{k} must be a positive whole number, got {d[k]!r}")
+    if not (_whole(m["marks_list_max"]) and m["marks_list_max"] > 0):
+        raise ValueError("marking.marks_list_max must be a positive whole number, got "
+                         f"{m['marks_list_max']!r}")
+    man = m["tool_manifest"]
+    if man is not None and not (isinstance(man, str) and man.strip()):
+        raise ValueError(f"marking.tool_manifest must be a file path or null, got {man!r}")
+
+
 def _percentile(value: object, where: str) -> None:
     if not (_number(value) and 0 < value <= 100):
         raise ValueError(f"{where} must be a percentile in (0, 100], got {value!r}")
@@ -257,6 +271,7 @@ def _validate(raw: dict[str, Any]) -> None:
     _positive(raw["marking"]["duplicate_warn_ms"], "marking.duplicate_warn_ms")
     _validate_display(raw["display"])
     _validate_views(raw)
+    _validate_app(raw)
     _validate_review(raw["review"])
     _validate_assignment(raw["assignment"])
     _validate_audit(raw["audit"])
@@ -273,4 +288,16 @@ def load_config(path: str | Path | None = None) -> Config:
             raise ValueError(f"{source} must hold a mapping of settings at the top level")
         raw = _merge(raw, over)
     _validate(raw)
-    return Config(raw=raw, schema=LabelSchema.from_config(raw["classes"]), source=source)
+    schema = LabelSchema.from_config(raw["classes"])
+    _validate_strip(schema, raw["marking"]["context_strip_s"])
+    return Config(raw=raw, schema=schema, source=source)
+
+
+def _validate_strip(schema: LabelSchema, strip_s: float) -> None:
+    """A point class's view must be shorter than the strip: the strip is what the sign-off's
+    whole-clip check counts, and with no strip that check could never be met."""
+    for c in schema.points:
+        if c.span_s >= strip_s:
+            raise ValueError(f"class {c.name!r} has span_s {c.span_s:g} s, which is not shorter "
+                             f"than marking.context_strip_s ({strip_s:g} s). Make span_s smaller "
+                             "or context_strip_s larger.")
