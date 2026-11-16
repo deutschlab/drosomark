@@ -6,6 +6,7 @@ a misspelt setting fails instead of the default silently applying.
 from __future__ import annotations
 
 import copy
+import math
 import warnings
 from dataclasses import dataclass
 from importlib import resources
@@ -103,6 +104,70 @@ def _validate_display(d: dict[str, Any]) -> None:
         _band([sp["fmin_hz"], sp["fmax_hz"]], f"{where} [fmin_hz, fmax_hz]")
 
 
+def _percentile(value: object, where: str) -> None:
+    if not (_number(value) and 0 < value <= 100):
+        raise ValueError(f"{where} must be a percentile in (0, 100], got {value!r}")
+
+
+def _validate_views(raw: dict[str, Any]) -> None:
+    m, sv, sp = raw["marking"], raw["survey"], raw["display"]["spectrogram"]
+    _percentile(m["view_y_percentile"], "marking.view_y_percentile")
+    spans = m["spans_s"]
+    if not (isinstance(spans, list) and spans and all(_number(s) and s > 0 for s in spans)):
+        raise ValueError(f"marking.spans_s must be a list of positive widths in s, got {spans!r}")
+    _positive(m["context_strip_s"], "marking.context_strip_s")
+    _positive(m["interval_context_strip_s"], "marking.interval_context_strip_s")
+    b = m["audio_clip_budget_s"]
+    if not (_number(b) and math.isfinite(b) and b >= 0):
+        raise ValueError(f"marking.audio_clip_budget_s must be a number >= 0, got {b!r}")
+    r = m["audio_max_rate_hz"]
+    if not (_whole(r) and r >= 1):
+        raise ValueError(f"marking.audio_max_rate_hz must be a positive whole number, got {r!r}")
+    if not (_whole(m["view_max_raw_samples"]) and m["view_max_raw_samples"] >= 2):
+        raise ValueError("marking.view_max_raw_samples must be a whole number >= 2, got "
+                         f"{m['view_max_raw_samples']!r}")
+    _positive(m["audio_context_s"], "marking.audio_context_s")
+    h = m["audio_headroom"]
+    if not (_number(h) and 0 < h <= 1):
+        raise ValueError(f"marking.audio_headroom must lie in (0, 1], got {h!r}")
+    if not (_number(m["audio_fade_s"]) and m["audio_fade_s"] >= 0):
+        raise ValueError(f"marking.audio_fade_s must be a number >= 0, got {m['audio_fade_s']!r}")
+    if not (_whole(sv["columns"]) and sv["columns"] >= 1):
+        raise ValueError(f"survey.columns must be a positive whole number, got {sv['columns']!r}")
+    _positive(sv["clip_sigma"], "survey.clip_sigma")
+    if not isinstance(sv["band_passed"], bool):
+        raise ValueError(f"survey.band_passed must be true or false, got {sv['band_passed']!r}")
+    _positive(sp["colour_span_db"], "display.spectrogram.colour_span_db")
+    f = sp["floor_below_median_db"]
+    if not _number(f):
+        raise ValueError(f"display.spectrogram.floor_below_median_db must be a number, got {f!r}")
+
+
+def _validate_review(r: dict[str, Any]) -> None:
+    gap = r["min_decision_gap_s"]
+    if not (_number(gap) and gap >= 0):
+        raise ValueError(f"review.min_decision_gap_s must be a number >= 0, got {gap!r}")
+    ceiling = _positive(r["spectrogram_ceiling_hz"], "review.spectrogram_ceiling_hz")
+    _, hi = _band(r["interval_panel_hz"], "review.interval_panel_hz")
+    if hi > ceiling:
+        raise ValueError(f"review.interval_panel_hz tops out at {hi:g} Hz, above "
+                         f"review.spectrogram_ceiling_hz {ceiling:g} Hz")
+    _positive(r["interval_panel_span_db"], "review.interval_panel_span_db")
+    _positive(r["crest_context_s"], "review.crest_context_s")
+    lo_cut = _positive(r["crest_interval_max"], "review.crest_interval_max")
+    hi_cut = _positive(r["crest_point_min"], "review.crest_point_min")
+    if not lo_cut < hi_cut:
+        raise ValueError(f"review.crest_interval_max ({lo_cut:g}) must be below "
+                         f"review.crest_point_min ({hi_cut:g})")
+    env = r["envelope"]
+    _band(env["point_band_hz"], "review.envelope.point_band_hz")
+    _band(env["interval_band_hz"], "review.envelope.interval_band_hz")
+    if not (_whole(env["butter_n"]) and env["butter_n"] > 0):
+        raise ValueError("review.envelope.butter_n must be a positive whole number, got "
+                         f"{env['butter_n']!r}")
+    _positive(env["smooth_s"], "review.envelope.smooth_s")
+
+
 def _validate_assignment(a: dict[str, Any]) -> None:
     roster = a["annotators"]
     if not isinstance(roster, list):
@@ -191,6 +256,8 @@ def _validate(raw: dict[str, Any]) -> None:
     _positive(raw["mains_fundamental_hz"], "mains_fundamental_hz")
     _positive(raw["marking"]["duplicate_warn_ms"], "marking.duplicate_warn_ms")
     _validate_display(raw["display"])
+    _validate_views(raw)
+    _validate_review(raw["review"])
     _validate_assignment(raw["assignment"])
     _validate_audit(raw["audit"])
 

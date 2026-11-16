@@ -1,4 +1,4 @@
-# drosomark default settings, for a nine-microphone, 10 kHz Drosophila courtship-song rig.
+# drosomark default settings, for a nine-microphone, 10 kHz Drosophila song rig.
 # Copy this file, change what differs for your rig, and pass it with --config.
 
 # What can be marked. A point is one sample (a pulse); an interval has a start and a stop (a sine bout).
@@ -18,15 +18,22 @@ marking:
   duplicate_warn_ms: 5.0     # two point marks closer than this are flagged as one event marked twice
   context_strip_s: 1.0       # the strip above the view while marking points
   interval_context_strip_s: 3.0   # the strip while marking intervals
-  audio_context_s: 1.0
-  audio_ref_percentile: 99.95
-  view_y_percentile: 99.9
-  view_max_raw_samples: 2400
+  audio_context_s: 1.0         # the audio around a view covers at least this much, centred on it
+  # Each channel plays at one gain for the whole clip, set so that at most this many seconds of
+  # the channel, in total, play louder than `audio_headroom` of full scale.
+  audio_clip_budget_s: 0.01
+  audio_headroom: 0.95         # the fraction of full scale that level plays at
+  audio_fade_s: 0.01           # fade in and out at the ends of each played segment
+  audio_max_rate_hz: 96000     # faster clips are resampled to this rate to play; the pitch is kept
+  view_y_percentile: 99.9      # the view's half-height: this percentile of |x| over the clip
+  view_max_raw_samples: 2400   # above this many samples a view draws min/max columns instead
 
+# The survey of every channel over the whole clip: min and max per column, in units of each
+# channel's robust noise, clipped at +-clip_sigma.
 survey:
   columns: 1200
   clip_sigma: 10.0
-  band_passed: true
+  band_passed: true    # survey the point band-pass rather than the raw trace
 
 # Display settings are in seconds and Hz, so they mean the same at any sample rate; each clip's
 # own rate turns them into samples. At 10 kHz they give 256/224 and 800/700 sample spectrogram
@@ -39,8 +46,8 @@ display:
   spectrogram:
     point:    {window_s: 0.0256, overlap_frac: 0.875, fmin_hz: 50.0, fmax_hz: 600.0}
     interval: {window_s: 0.08,   overlap_frac: 0.875, fmin_hz: 30.0, fmax_hz: 270.0}
-    colour_span_db: 35.0
-    floor_below_median_db: 10.0
+    colour_span_db: 35.0          # dB from the bottom to the top of the colour scale
+    floor_below_median_db: 10.0   # the bottom sits this far below the clip's median for that panel
   chart_width_px: 850
   survey_height_px: 270
   context_strip_height_px: 110
@@ -61,14 +68,20 @@ assignment:
   coverage_annotator: null
 
 # Proposal review and its spot-check.
+# The wide panel uses display.spectrogram.colour_span_db; the narrow interval panel has its own span.
 review:
   min_decision_gap_s: 1.0
-  spectrogram_ceiling_hz: 1000.0
-  interval_panel_hz: [90.0, 260.0]
-  colour_span_db: 35.0
-  crest_context_s: 0.5
-  crest_point_min: 6.0
-  crest_interval_max: 3.0
+  spectrogram_ceiling_hz: 1000.0   # top of the wide spectrogram panel
+  interval_panel_hz: [90.0, 260.0]  # the narrow panel for interval classes, inside that ceiling
+  interval_panel_span_db: 30.0     # dB from the bottom to the top of that panel's colour scale
+  crest_context_s: 0.5             # the crest factor is read over this much of the point envelope
+  crest_point_min: 6.0             # a crest above this reads as transients
+  crest_interval_max: 3.0          # a crest below this reads as a sustained tone
+  envelope:                        # the band-energy envelopes drawn under the waveform
+    point_band_hz: [200.0, 400.0]
+    interval_band_hz: [120.0, 190.0]
+    butter_n: 4                    # Butterworth order of both band-passes (run forward and back)
+    smooth_s: 0.005                # moving-average width of the envelope
 
 audit:
   conf: 0.99          # one-sided confidence of the upper bound on the error rate
