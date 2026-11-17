@@ -83,6 +83,11 @@ def atomic_csv(df: pd.DataFrame, dest: str | Path) -> None:
     _atomic_bytes(text.encode("utf-8"), Path(dest))
 
 
+def atomic_bytes(data: bytes, dest: str | Path) -> None:
+    """Write `data` to `dest` atomically."""
+    _atomic_bytes(data, Path(dest))
+
+
 def atomic_text(text: str, dest: str | Path) -> None:
     """Write `text` to `dest` atomically, as UTF-8."""
     _atomic_bytes(text.encode("utf-8"), Path(dest))

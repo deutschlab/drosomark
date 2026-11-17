@@ -16,7 +16,7 @@ import pytest
 
 from drosomark import cli
 from drosomark.config import load_config
-from drosomark.protocol import ledger, marks, queue
+from drosomark.protocol import ledger, marks, queue, returns
 from drosomark.protocol.review import candidates
 from drosomark.protocol.review import ledger as rl
 from drosomark.readers import Hdf5Reader, NpyReader, NpzReader
@@ -213,7 +213,8 @@ def test_the_file_names_in_file_formats_are_the_code_constants():
     text = (DOCS / "file-formats.md").read_text(encoding="utf-8")
     for name in (queue.QUEUE_FILE, ledger.REVIEW_LEDGER, candidates.CANDIDATES_FILE,
                  rl.DECISIONS_FILE, rl.AUDIT_FILE, rl.ORDER_FILE, rl.ROUNDS_FILE, rl.TOOL_LOG,
-                 marks.ANNOTATION_SUFFIX, candidates.PROPOSALS_SUFFIX, cli.CLIPS_DIR + "/"):
+                 marks.ANNOTATION_SUFFIX, candidates.PROPOSALS_SUFFIX, cli.CLIPS_DIR + "/",
+                 queue.QUEUE_RECORD, returns.COLLECTED_FILE):
         assert name in text, name
 
 

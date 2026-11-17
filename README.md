@@ -52,8 +52,8 @@ drosomark export --dir my_review_demo --out my_training_set
 ```
 
 Fix the proposed marks and decide each clip, then switch to the spot-check in the sidebar.
-`audit-report` prints the spot-check's result, and `export` copies the clips that
-train, with a `manifest.csv`.
+`audit-report` prints the spot-check's result. `export` copies the marks of the clips that
+train, with a `manifest.csv`; the audio stays in `clips/`.
 
 `examples/other_rig` is a third practice set, for a different rig: one channel at 44.1 kHz with
 its own classes, `click` and `trill`. Each example has a `make_*.py` script in `examples/` that
@@ -63,13 +63,19 @@ writes it again.
 
 ```bash
 drosomark init my_project --annotators a1,a2
-drosomark check-config my_project/config.yaml --rate 10000
-drosomark progress --dir my_project --annotator a1
-drosomark pack --dir my_project --annotator a1
+drosomark queue --dir my_project
+drosomark mark --dir my_project --annotator a1
 ```
+
+Between `init` and `mark`, [Your own data](docs/your-own-data.md) has four steps: put your
+clips in `my_project/clips/` (step 3), set the channels and bands (step 4), write the queue
+(step 5) and write down the marking rules (step 6). The guide goes on to a first signed-off clip,
+and to a first reviewed one.
 
 ## Documentation
 
+- [Your own data, step by step](docs/your-own-data.md): from long recordings to clips, a
+  project, a queue, a first signed-off clip and a first reviewed clip.
 - [Adapting drosomark to your rig](docs/configuration.md): channels, sample rate, clip
   formats, label classes, keys and every setting.
 - [Marking clips by hand](docs/marking.md): the guide for annotators.

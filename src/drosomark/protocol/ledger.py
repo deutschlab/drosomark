@@ -31,8 +31,8 @@ from drosomark.protocol.queue import assigned_clip_keys, read_queue
 from drosomark.schema import LabelSchema
 
 __all__ = ["CLASS_SEPARATOR", "REVIEW_COLUMNS", "REVIEW_LEDGER", "SignOff", "SignOffRefused",
-           "check_annotator_id", "count_double_annotated", "own_ledger_rows", "read_ledger",
-           "read_ledger_from_config", "sign_off", "sign_off_from_config"]
+           "check_annotator_id", "check_ledger_rows", "count_double_annotated", "own_ledger_rows",
+           "read_ledger", "read_ledger_from_config", "sign_off", "sign_off_from_config"]
 
 REVIEW_LEDGER = "reviewed.csv"
 REVIEW_COLUMNS = ("clip_key", "annotator", "classes", "reviewed_utc",
@@ -118,6 +118,12 @@ def _check(led: pd.DataFrame, where: str, schema: LabelSchema,
         raise ValueError(f"{where}: {int(dupes.sum())} rows repeat a (clip_key, annotator) pair "
                          f"(e.g. {first}), which counts one pass twice. To record a re-review, "
                          "edit the existing row.")
+
+
+def check_ledger_rows(led: pd.DataFrame, where: str, schema: LabelSchema,
+                      annotators: Iterable[str], convention_required: bool) -> None:
+    """Refuse ledger rows that `read_ledger` would refuse; `where` names them in the message."""
+    _check(led, where, schema, _roster(annotators), convention_required)
 
 
 def _parse(source: str | Path | io.StringIO, where: str) -> pd.DataFrame:

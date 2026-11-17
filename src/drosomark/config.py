@@ -22,6 +22,34 @@ from drosomark.stats.bounds import checkpoints, round_alpha
 _OPEN_SECTIONS: frozenset[str] = frozenset({"assignment.person_of"})
 
 
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """A safe YAML loader that refuses a key repeated in one mapping, which plain YAML resolves by
+    keeping the last copy without a word."""
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
+        seen: dict[Any, int] = {}
+        for key_node, _ in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                continue
+            key = self.construct_object(key_node, deep=True)
+            line = key_node.start_mark.line + 1
+            try:
+                first = seen.get(key)
+            except TypeError:
+                continue
+            if first is not None:
+                raise ValueError(f"the key {key!r} appears twice in one section, at line {first} "
+                                 f"and line {line}. Keep one: YAML would keep only the second.")
+            seen[key] = line
+        return super().construct_mapping(node, deep)
+
+
+def safe_load_unique(text: str) -> Any:
+    """`yaml.safe_load`, refusing a key repeated in one mapping (ValueError, with the key and both
+    lines)."""
+    return yaml.load(text, Loader=_UniqueKeyLoader)
+
+
 def default_config_text() -> str:
     """The packaged default settings, as text (to copy and edit)."""
     return resources.files("drosomark").joinpath("default.yaml").read_text(encoding="utf-8")
@@ -254,6 +282,9 @@ def _validate_assignment(a: dict[str, Any]) -> None:
         if not cov:
             raise ValueError("assignment.rule 'prefix:N' needs assignment.coverage_annotator: "
                              "the one annotator who gets the whole queue")
+    if not (_whole(a["queue_seed"]) and a["queue_seed"] >= 0):
+        raise ValueError(f"assignment.queue_seed must be a whole number >= 0, got "
+                         f"{a['queue_seed']!r}")
     person_of = a["person_of"]
     if not isinstance(person_of, dict):
         raise ValueError("assignment.person_of must map annotator ids to people, got "
@@ -368,11 +399,11 @@ def _validate(raw: dict[str, Any]) -> None:
 
 def load_config(path: str | Path | None = None) -> Config:
     """Load the defaults, overlay `path` if given, and validate."""
-    raw = yaml.safe_load(default_config_text())
+    raw = safe_load_unique(default_config_text())
     source = None
     if path is not None:
         source = Path(path)
-        over = yaml.safe_load(source.read_text(encoding="utf-8")) or {}
+        over = safe_load_unique(source.read_text(encoding="utf-8")) or {}
         if not isinstance(over, dict):
             raise ValueError(f"{source} must hold a mapping of settings at the top level")
         raw = _merge(raw, over)

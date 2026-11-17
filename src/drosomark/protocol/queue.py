@@ -4,25 +4,96 @@ The queue is a CSV with `order` and `clip_key` columns. Its order is the `order`
 never re-sorted, because a prefix of it is an assignment. `assignment.rule` is `all` (everyone
 gets the whole queue) or `prefix:N` (the coverage annotator gets it all, everyone else its first
 N rows).
+
+`drosomark queue` writes the queue once, and records how it was ordered in `annotation_queue.json`
+beside it, with the queue file's sha256. A queue that differs from its record is refused.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 import pandas as pd
 
 from drosomark.config import Config
-from drosomark.protocol.names import check_clip_key
+from drosomark.protocol.names import case_clash, check_clip_key
+from drosomark.protocol.review.candidates import seeded_order
 
 QUEUE_FILE = "annotation_queue.csv"
 QUEUE_COLUMNS = ("order", "clip_key")
+QUEUE_RECORD = "annotation_queue.json"
+QUEUE_ORDERS = ("random", "name")
+
+
+def queue_order(clip_keys: Iterable[str], order: str, seed: int | None = None) -> list[str]:
+    """`clip_keys` in queue order.
+
+    `name` sorts them as text. `random` is a permutation seeded by `seed` and keyed on each clip
+    key, so any prefix of it is a random sample of the clips. Two keys that differ only in case
+    are refused.
+    """
+    keys = sorted({str(k) for k in clip_keys})
+    clash = case_clash(keys)
+    if clash:
+        raise ValueError(f"clip keys {clash[0]} and {clash[1]} differ only in case. On macOS and "
+                         "Windows their files are one file, so one clip's marks would overwrite "
+                         "the other's. Rename one of the clips.")
+    if order == "name":
+        if seed is not None:
+            raise ValueError("a seed applies only to the random order")
+        return keys
+    if order == "random":
+        if seed is None or isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+            raise ValueError(f"the random order needs a whole-number seed >= 0, got {seed!r}")
+        return seeded_order(keys, seed)
+    raise ValueError(f"the queue order must be one of {list(QUEUE_ORDERS)}, got {order!r}")
+
+
+def queue_text(keys: Sequence[str]) -> str:
+    """The queue file for `keys`, in that order, numbered from 1."""
+    rows = [",".join(QUEUE_COLUMNS)] + [f"{i},{check_clip_key(k)}" for i, k in enumerate(keys, 1)]
+    return "\n".join(rows) + "\n"
+
+
+def queue_sha256(path: str | Path) -> str:
+    """The sha256 of the queue file's bytes."""
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def check_queue_record(path: str | Path) -> None:
+    """Refuse the queue at `path` when `annotation_queue.json` beside it records another sha256.
+
+    A queue with no record beside it was made by hand and is accepted.
+    """
+    path = Path(path)
+    record = path.with_name(QUEUE_RECORD)
+    if not record.is_file():
+        return
+    try:
+        want = json.loads(record.read_text(encoding="utf-8"))["queue_sha256"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ValueError(f"{record} cannot be read ({exc}), so the queue cannot be checked against "
+                         "it. Restore it from the copy you were given.") from None
+    if not path.is_file():
+        raise FileNotFoundError(f"no clip queue at {path}, though {record.name} records one. "
+                                "Restore the queue from the copy you were given.")
+    got = queue_sha256(path)
+    if got != want:
+        raise ValueError(
+            f"{path} was edited after `drosomark queue` wrote it: its sha256 is {got[:12]}, and "
+            f"{record.name} records {str(want)[:12]}. The queue is the assignment, so an edit "
+            "moves clips between annotators. Restore the queue from the copy you were given. If "
+            f"the edit is deliberate, delete {record.name}; the queue is then taken as made by "
+            "hand.")
 
 
 def read_queue(path: str | Path, known_keys: Iterable[str]) -> list[str]:
     """The clip keys of the queue at `path`, in queue order.
 
-    Refused: a missing file or column, an `order` that is not a whole number or repeats, a blank,
+    Refused: a queue that differs from its `annotation_queue.json` record, a missing file or
+    column, an `order` that is not a whole number or repeats, a blank,
     padded, invalid or repeated key, and a queue that does not name exactly the clips in
     `known_keys`.
     """
@@ -32,6 +103,7 @@ def read_queue(path: str | Path, known_keys: Iterable[str]) -> list[str]:
     if not path.is_file():
         raise FileNotFoundError(f"no clip queue at {path}. The queue is the assignment: without "
                                 "it, which clips each annotator was given cannot be established.")
+    check_queue_record(path)
     q = pd.read_csv(path, dtype=str, keep_default_na=False)
     missing = [c for c in QUEUE_COLUMNS if c not in q.columns]
     if missing:

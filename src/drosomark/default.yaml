@@ -74,6 +74,7 @@ assignment:
   person_of: {}             # pass id -> person, e.g. {a1_pass2: a1}
   rule: all                 # all, or prefix:N
   coverage_annotator: null  # with prefix:N, the id that gets the whole queue
+  queue_seed: 0             # the seed `drosomark queue` orders the clips by, unless --seed is given
 
 # Proposal review and its spot-check.
 # The wide panel uses display.spectrogram.colour_span_db; the narrow interval panel has its own span.

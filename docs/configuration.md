@@ -4,8 +4,10 @@ Every setting lives in one YAML file. A project's `config.yaml` needs to hold on
 the packaged defaults; anything it leaves out keeps its default. A key the defaults do not have is
 refused, so a misspelt setting stops the tool instead of being ignored.
 
-`drosomark init <folder>` writes a starter `config.yaml` that is a copy of the defaults. Check a
-settings file, and what it gives at your sample rate, with:
+`drosomark init <folder>` writes a starter `config.yaml` that is a copy of the defaults.
+[Your own data, step by step](your-own-data.md) goes through a whole project, from cutting
+recordings into clips to a first signed-off clip. Check a settings file, and what it gives at your
+sample rate, with:
 
 ```bash
 drosomark check-config config.yaml --rate 44100
@@ -65,6 +67,8 @@ narrower, so at least one width must be that narrow.
 `assignment.annotators` lists every id allowed to sign off or review; another id is refused.
 `assignment.rule` is `all` (everyone gets the whole queue) or `prefix:N` (the
 `assignment.coverage_annotator` gets the whole queue, everyone else its first N rows).
+`drosomark queue` writes the queue in a random order seeded by `assignment.queue_seed`, so a
+prefix is a random sample of the clips.
 
 ## The marking convention
 
@@ -178,6 +182,7 @@ Who marks what. `annotators` lists every id allowed to sign off, so a misspelt i
 | `assignment.person_of` | `{}` | pass id -> person, e.g. {a1_pass2: a1} |
 | `assignment.rule` | `all` | all, or prefix:N |
 | `assignment.coverage_annotator` | `null` | with prefix:N, the id that gets the whole queue |
+| `assignment.queue_seed` | `0` | the seed `drosomark queue` orders the clips by, unless --seed is given |
 
 ### `review`
 

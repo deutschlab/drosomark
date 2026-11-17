@@ -22,7 +22,7 @@ import pandas as pd
 
 from drosomark.config import Config
 from drosomark.protocol.marks import Marks
-from drosomark.protocol.names import check_clip_key
+from drosomark.protocol.names import case_clash, check_clip_key
 from drosomark.schema import LabelSchema
 
 CANDIDATES_FILE = "candidates.csv"
@@ -76,7 +76,8 @@ class Candidates:
 def read_candidates(path: str | Path, cfg: Config, clip_set: Iterable[str]) -> Candidates:
     """The candidate table at `path`, checked.
 
-    Refused: a missing file or `clip_key` column, a blank, invalid or repeated key, a key with no
+    Refused: a missing file or `clip_key` column, a blank, invalid or repeated key, two keys that
+    differ only in case, a key with no
     clip file in `clip_set`, a configured column that is missing, a blank cell in the group,
     cluster or bucket column, and a `channel` that is not a whole number >= 0.
     """
@@ -108,6 +109,13 @@ def read_candidates(path: str | Path, cfg: Config, clip_set: Iterable[str]) -> C
     if dup.any():
         raise ValueError(f"{path}: row {int(np.flatnonzero(dup)[0]) + 2} repeats a clip_key, so "
                          "one clip would be reviewed twice")
+    clash = case_clash(t["clip_key"])
+    if clash:
+        rows = [int(np.flatnonzero(t["clip_key"] == k)[0]) + 2 for k in clash]
+        # Rows, not keys: a key may name what the screen keeps hidden.
+        raise ValueError(f"{path}: rows {rows[0]} and {rows[1]} hold clip keys that differ only "
+                         "in case. On macOS and Windows their files are one file, so one clip's "
+                         "marks would overwrite the other's. Rename one of the clips.")
     _check_grouping(t, {s: named[s] for s in GROUPING_SETTINGS}, str(path))
     if CHANNEL_COLUMN in t.columns:
         cells = t[CHANNEL_COLUMN].str.strip()

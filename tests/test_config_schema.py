@@ -1,4 +1,6 @@
 """Settings load over the packaged defaults, refuse what they cannot use, and name the classes."""
+from pathlib import Path
+
 import pytest
 
 from drosomark.config import load_config
@@ -166,3 +168,52 @@ def test_a_class_name_may_have_32_characters_but_not_33():
     assert LabelClass(ok, "point", "P", 0.03, "#000").name == ok
     with pytest.raises(ValueError, match="lower case"):
         LabelClass(ok + "x", "point", "P", 0.03, "#000")
+
+
+# ------------------------------------------------------------------- a key written twice
+
+@pytest.mark.parametrize("text, key, lines", [
+    ("channels:\n  count: 4\nmains_fundamental_hz: 60\nchannels:\n  count: 2\n", "channels",
+     (1, 4)),
+    ("review:\n  min_decision_gap_s: 1.0\n  click_tolerance_s: 0.002\n  min_decision_gap_s: 2\n",
+     "min_decision_gap_s", (2, 4)),
+    ("channels: {count: 4, count: 2}\n", "count", (1, 1)),
+])
+def test_a_key_written_twice_is_refused_with_the_key_and_both_lines(tmp_path, text, key, lines):
+    p = tmp_path / "c.yaml"
+    p.write_text(text)
+    with pytest.raises(ValueError, match=rf"the key '{key}' appears twice in one section, at line "
+                                         rf"{lines[0]} and line {lines[1]}"):
+        load_config(p)
+
+
+def test_the_cli_says_which_key_is_written_twice(tmp_path, capsys):
+    from drosomark import cli
+
+    p = tmp_path / "c.yaml"
+    p.write_text("channels:\n  count: 4\nchannels:\n  names: [a, b, c, d]\n")
+    assert cli.main(["check-config", str(p)]) == cli.EXIT_REFUSED
+    err = capsys.readouterr().err
+    assert "'channels' appears twice" in err and "line 1 and line 3" in err and str(p) in err
+
+
+def test_the_same_key_in_two_sections_and_a_merge_key_override_are_fine(tmp_path):
+    from drosomark.config import safe_load_unique
+
+    assert safe_load_unique("a: {x: 1}\nb: {x: 2}\n") == {"a": {"x": 1}, "b": {"x": 2}}
+    assert safe_load_unique("base: &b {x: 1}\nd:\n  <<: *b\n  x: 2\n")["d"] == {"x": 2}
+
+
+def test_every_bundled_settings_file_loads_with_the_strict_loader(tmp_path):
+    from drosomark import cli
+
+    repo = Path(__file__).resolve().parents[1]
+    found = sorted(repo.glob("examples/*/config.yaml")) + sorted(repo.glob("configs/*.yaml"))
+    assert len(found) >= 3
+    for f in found:
+        load_config(f)
+    load_config()
+    for review in ([], ["--review"]):
+        d = tmp_path / f"p{len(review)}"
+        assert cli.main(["init", str(d), "--annotators", "a1,a2", *review]) == 0
+        load_config(d / "config.yaml")

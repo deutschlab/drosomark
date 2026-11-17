@@ -23,13 +23,21 @@ unless `channels.count` says so.
 
 The clips in marking order. The order is the `order` column and is never re-sorted, because a
 prefix of it can be an assignment (`assignment.rule: prefix:N`). The queue must name exactly the
-clips in `clips/`.
+clips in `clips/`. `drosomark queue` writes it from the clips.
 
 <!-- columns:queue -->
 | column | meaning |
 |---|---|
 | `order` | a whole number, unique |
 | `clip_key` | the clip's file name without its extension |
+
+## How the queue was made: `annotation_queue.json`
+
+Written by `drosomark queue` beside the queue: `order` (`random` or `name`), `seed` (null for
+`name`), `clips`, `queue_sha256` (the queue file as written), `written_utc` and `drosomark` (the
+version). It is never replaced. While it is there, the tools refuse a queue whose sha256 differs
+from `queue_sha256`, since an edited queue moves clips between annotators. A queue with no record
+beside it counts as made by hand and is accepted.
 
 ## Marks: `<clip_key>_annotations.csv`
 
@@ -76,6 +84,13 @@ for each saved change: the clip and its file's sha256. Notes go to
 
 What `drosomark pack` writes for an annotator to send back: their folder as
 `annotations/<annotator>/...` and only their own ledger rows as `reviewed_<annotator>.csv`.
+`<time>` is the UTC time it was packed, as `20261101T120000Z`.
+
+## Collected returns: `annotations/collected.csv`
+
+Written by `drosomark.protocol.returns.collect_return`, one row per annotator: `annotator`,
+`packed_utc` (the time in the newest return taken from them) and `archive` (its file name). A
+return no newer than that leaves the annotator's marks as they are.
 
 ## The candidates: `candidates.csv`
 

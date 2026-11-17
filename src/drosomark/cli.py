@@ -8,9 +8,12 @@ A project is one folder:
     annotations/<id>/         each annotator's marks, one <clip_key>_annotations.csv per clip
     annotations/reviewed.csv  the sign-off ledger, shared by every annotator
 
-A project reviewed from a detector's proposals also holds `candidates.csv` (the clips to review),
-`proposals/<clip_key>_proposals.csv` (written by the detector) and `review/` (written by
-`drosomark review`).
+`drosomark queue` writes the queue from the clips, and records how it ordered them in
+`annotation_queue.json`.
+
+A project reviewed from a detector's proposals holds `clips/`, `candidates.csv` (the clips to
+review), `proposals/<clip_key>_proposals.csv` (written by the detector) and `review/` (written by
+`drosomark review`). `drosomark init --review` starts one.
 
 Exit status: 0 done, 1 refused or failed, 2 the command line itself is wrong, 130 stopped with
 Ctrl+C.
@@ -19,7 +22,10 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import importlib.util
+import json
+import os
 import re
 import socket
 import subprocess
@@ -48,10 +54,26 @@ from drosomark.protocol.marks import (
     marked_classes,
     read_annotation,
 )
-from drosomark.protocol.names import check_annotator_id, check_clip_key
-from drosomark.protocol.queue import QUEUE_COLUMNS, QUEUE_FILE, assigned_clip_keys, read_queue
-from drosomark.protocol.returns import package_return
-from drosomark.protocol.review.candidates import CANDIDATES_FILE
+from drosomark.protocol.names import case_clash, check_annotator_id, check_clip_key
+from drosomark.protocol.queue import (
+    QUEUE_COLUMNS,
+    QUEUE_FILE,
+    QUEUE_ORDERS,
+    QUEUE_RECORD,
+    assigned_clip_keys,
+    check_queue_record,
+    queue_order,
+    queue_text,
+    read_queue,
+)
+from drosomark.protocol.returns import PACK_STAMP, package_return
+from drosomark.protocol.review.candidates import (
+    CANDIDATES_FILE,
+    CHANNEL_COLUMN,
+    PROPOSAL_COLUMNS,
+    PROPOSALS_DIR,
+    PROPOSALS_SUFFIX,
+)
 from drosomark.readers import load_clip, registered_extensions
 
 CONFIG_FILE = "config.yaml"
@@ -136,8 +158,8 @@ def unknown_id(role: str, given: str, roster: Sequence[str]) -> str:
 def clip_files(project: Path) -> dict[str, Path]:
     """`{clip_key: file}` for every clip in `<project>/clips`, by the registered readers' suffixes.
 
-    Hidden files are skipped. Two files for one key, or a name that cannot be a clip key, are
-    refused.
+    Hidden files are skipped. Two files for one key, two keys that differ only in case, and a
+    name that cannot be a clip key are refused.
     """
     folder = project / CLIPS_DIR
     if not folder.is_dir():
@@ -155,7 +177,21 @@ def clip_files(project: Path) -> dict[str, Path]:
         if key in out:
             raise Refused(f"clip {key} has two files, {out[key].name} and {f.name}. Keep one.")
         out[key] = f
+    clash = case_clash(out)
+    if clash:
+        a, b = out[clash[0]], out[clash[1]]
+        raise Refused(f"clips {a.name} and {b.name} have keys that differ only in case. On macOS "
+                      "and Windows their marks files are one file, so one clip's marks would "
+                      "overwrite the other's. Rename one of them.")
     return out
+
+
+def check_queue(project: Path) -> None:
+    """Refuse a queue edited after `drosomark queue` wrote it (see `check_queue_record`)."""
+    try:
+        check_queue_record(project / QUEUE_FILE)
+    except (OSError, ValueError) as exc:
+        raise Refused(str(exc)) from exc
 
 
 def _queue(project: Path, clips: dict[str, Path]) -> list[str]:
@@ -177,6 +213,8 @@ def _marked(path: Path, cfg: Config) -> set[str] | None:
 
 # ------------------------------------------------------------------------------------- init
 
+GUIDE_URL = "https://github.com/deutschlab/drosomark/blob/main/docs/your-own-data.md"
+
 _README = """\
 drosomark project
 =================
@@ -188,10 +226,13 @@ drosomark project
   annotations/<id>/         each annotator's marks: <clip_key>_annotations.csv per clip
   annotations/reviewed.csv  the sign-off ledger: one row per clip and annotator
 
-Before marking, put the clips in clips/, list every one in annotation_queue.csv, and set
-assignment.annotators in config.yaml. Then check the settings at your sample rate:
+Before marking, put the clips in clips/{roster}. Write your marking rules in
+convention.md, with a line CONVENTION VERSION: `v1`, and set convention.path: convention.md in
+config.yaml, so each sign-off records the rules it was made under. Check the settings at your
+sample rate, then write the queue from the clips:
 
-  drosomark check-config config.yaml --rate 10000
+  drosomark check-config config.yaml --rate <your sample rate>
+  drosomark queue --dir .
 
 Marking, from this folder:
 
@@ -201,12 +242,67 @@ Marking, from this folder:
   drosomark pack --dir . --annotator <id>
 
 `pack` writes one zip with your annotations/<id>/ folder and your own ledger rows, to send back.
+
+The step-by-step guide, from long recordings to a first signed-off clip:
+{guide}
 """
 
 
-def readme() -> str:
-    """The README written by `init`, listing the clip formats this install can read."""
-    return _README.format(extensions=", ".join(registered_extensions()))
+def readme(annotators: Sequence[str] = ()) -> str:
+    """The README written by `init`, listing the clip formats this install can read. It asks for
+    the annotator roster only when `annotators` is empty."""
+    roster = "" if annotators else " and set assignment.annotators in config.yaml"
+    return _README.format(extensions=", ".join(registered_extensions()), roster=roster,
+                          guide=GUIDE_URL)
+
+
+_REVIEW_README = """\
+drosomark review project
+========================
+
+  config.yaml       the settings; change only what differs for your rig
+  clips/            one file per clip, named <clip_key>.<ext>
+                    ({extensions}; .npy takes a .json sidecar for the rate)
+  {candidates:<17} the clips to review, written by your detector
+  {proposals:<17} the proposed events, written by your detector, one file per clip
+  review/           written by the review app: decisions, spot-check and log
+
+What your detector writes
+-------------------------
+
+{candidates} has a clip_key column and one row per clip to review. A clip key is the
+clip's file name without its extension. An optional `channel` column names the channel shown
+first (0 is the first channel). Other columns, such as a group, can be named in config.yaml
+under `audit`.
+
+{proposals}<clip_key>{suffix} is one file per clip in {candidates}, with the header
+
+  {header}
+
+`name` is one of the classes in config.yaml. Times are seconds from the start of the clip. A
+point has its stop equal to its start; an interval stops after it starts. `channel` is optional.
+A clip with nothing proposed still gets a file, with just the header.
+
+{roster}Then, from this folder:
+
+  drosomark check-config config.yaml --rate <your sample rate>
+  drosomark review --dir . --reviewer <id>
+  drosomark audit-report --dir .
+  drosomark export --dir . --out <a new folder>
+
+The step-by-step guide, step 9 for a review:
+{guide}
+"""
+
+
+def review_readme(annotators: Sequence[str] = ()) -> str:
+    """The README written by `init --review`: the layout and what a detector writes. It asks for
+    the reviewer roster only when `annotators` is empty."""
+    roster = "" if annotators else "Set assignment.annotators in config.yaml to the reviewer ids. "
+    return _REVIEW_README.format(
+        extensions=", ".join(registered_extensions()), candidates=CANDIDATES_FILE,
+        proposals=f"{PROPOSALS_DIR}/", suffix=PROPOSALS_SUFFIX,
+        header=",".join([*PROPOSAL_COLUMNS, CHANNEL_COLUMN]), roster=roster, guide=GUIDE_URL)
 
 
 def _starter_config(annotators: list[str]) -> str:
@@ -231,10 +327,15 @@ def cmd_init(args: argparse.Namespace) -> int:
             raise Refused(f"--annotators: {exc}") from exc
     if len(set(ids)) != len(ids):
         raise Refused(f"--annotators repeats an id: {ids}")
-    files = {CONFIG_FILE: _starter_config(ids),
-             QUEUE_FILE: ",".join(QUEUE_COLUMNS) + "\n",
-             README_FILE: readme()}
-    folders = [CLIPS_DIR, ANNOTATIONS_DIR]
+    if args.review:
+        files = {CONFIG_FILE: _starter_config(ids), CANDIDATES_FILE: "clip_key\n",
+                 README_FILE: review_readme(ids)}
+        folders = [CLIPS_DIR, PROPOSALS_DIR]
+    else:
+        files = {CONFIG_FILE: _starter_config(ids),
+                 QUEUE_FILE: ",".join(QUEUE_COLUMNS) + "\n",
+                 README_FILE: readme(ids)}
+        folders = [CLIPS_DIR, ANNOTATIONS_DIR]
     taken = [n for n in files if (root / n).exists()]
     taken += [n for n in folders if (root / n).exists() and not (root / n).is_dir()]
     if taken:
@@ -246,10 +347,106 @@ def cmd_init(args: argparse.Namespace) -> int:
     for name, text in files.items():
         with (root / name).open("x", encoding="utf-8", newline="\n") as f:
             f.write(text)
-    print(f"created a drosomark project in {root}:")
-    for name in (CONFIG_FILE, *(f"{n}/" for n in folders), QUEUE_FILE, README_FILE):
+    kind = "review project" if args.review else "project"
+    print(f"created a drosomark {kind} in {root}:")
+    for name in (CONFIG_FILE, *(f"{n}/" for n in folders), *list(files)[1:]):
         print(f"  {name}")
     print(f"Next: read {root / README_FILE}.")
+    return EXIT_OK
+
+
+# ------------------------------------------------------------------------------------ queue
+
+def _queue_rows(path: Path) -> int:
+    """The rows a queue file lists below its header; 0 when there is no file."""
+    if not path.is_file():
+        return 0
+    lines = [ln for ln in path.read_text(encoding="utf-8-sig").splitlines() if ln.strip()]
+    if lines and lines[0].strip() == ",".join(QUEUE_COLUMNS):
+        lines = lines[1:]
+    return len(lines)
+
+
+def _write_new(path: Path, text: str) -> None:
+    """Write `path` whole or not at all."""
+    tmp = path.with_name(f".{path.name}.tmp")
+    with tmp.open("w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def marking_started(project: Path) -> str | None:
+    """What shows that marking has started in `project`, or None: a sign-off row in the ledger,
+    or a file in an annotator's folder."""
+    ann = project / ANNOTATIONS_DIR
+    ledger = ann / REVIEW_LEDGER
+    if ledger.is_file():
+        rows = [ln for ln in ledger.read_text(encoding="utf-8-sig").splitlines()[1:] if ln.strip()]
+        if rows:
+            return f"{ledger} holds {len(rows)} sign-off row(s)"
+    if ann.is_dir():
+        for folder in sorted(p for p in ann.iterdir() if p.is_dir()):
+            files = sorted(f for f in folder.rglob("*")
+                           if f.is_file() and not f.name.startswith("."))
+            if files:
+                return f"{folder} holds files (e.g. {files[0].name})"
+    return None
+
+
+def cmd_queue(args: argparse.Namespace) -> int:
+    project = _project(args.dir)
+    cfg = _load(config_path(args.config, project))
+    if args.order == "name" and args.seed is not None:
+        print("drosomark queue: error: --seed orders the clips at random, so it does not go "
+              "with --order name.", file=sys.stderr)
+        return EXIT_USAGE
+    started = marking_started(project)
+    if started:
+        raise Refused(f"marking has started here: {started}. Nothing was written. Each annotator "
+                      "is assigned a part of the queue, so a new queue would move clips between "
+                      "annotators. Keep the queue you have.")
+    path = project / QUEUE_FILE
+    record = project / QUEUE_RECORD
+    listed = _queue_rows(path)
+    if listed:
+        raise Refused(f"{path} already lists {listed} clip(s). The queue is the assignment, so "
+                      "it is never replaced. Nothing was written. To start over before anyone "
+                      f"marks, delete it and {QUEUE_RECORD} yourself, then run this again.")
+    if record.exists():
+        raise Refused(f"{record} already exists, so a queue was made here before. Nothing was "
+                      "written; the record is never replaced. To start over before anyone marks, "
+                      "delete it yourself, then run this again.")
+    clips = clip_files(project)
+    if not clips:
+        raise Refused(f"{project / CLIPS_DIR} holds no clip file. Put one file per clip there, "
+                      f"ending in {', '.join(registered_extensions())}, then run this again.")
+    known = set(registered_extensions())
+    skipped = sorted(f.name for f in (project / CLIPS_DIR).iterdir() if f.is_file()
+                     and not f.name.startswith(".") and f.suffix.lower() not in known)
+    if skipped:
+        print(f"warning: {len(skipped)} file(s) in {CLIPS_DIR}/ have no reader and are left out "
+              f"of the queue (e.g. {skipped[0]}).", file=sys.stderr)
+    seed = None
+    if args.order == "random":
+        seed = args.seed if args.seed is not None else int(cfg["assignment"]["queue_seed"])
+    try:
+        keys = queue_order(clips, args.order, seed)
+    except ValueError as exc:
+        raise Refused(str(exc)) from exc
+    text = queue_text(keys)
+    rec = {"order": args.order, "seed": seed, "clips": len(keys),
+           "queue_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+           "written_utc": datetime.now(UTC).isoformat(timespec="seconds"),
+           "drosomark": __version__}
+    # The queue first, so the record never describes a queue that is not there.
+    _write_new(path, text)
+    with record.open("x", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(rec, indent=2) + "\n")
+    read_queue(path, clips)
+    how = f"random order, seed {seed}" if seed is not None else "name order"
+    print(f"wrote {QUEUE_FILE}: {len(keys)} clip(s) in {how}. This is recorded in "
+          f"{QUEUE_RECORD}.")
+    print(f"first in the queue: {_listed(keys)}")
     return EXIT_OK
 
 
@@ -310,6 +507,7 @@ def cmd_mark(args: argparse.Namespace) -> int:
     if not (project / QUEUE_FILE).is_file():
         raise Refused(f"{project} has no {QUEUE_FILE}, so there is nothing to mark. Create a "
                       f"project with `drosomark init`.")
+    check_queue(project)
     _check_app_modules("the marking app")
     app = _app_path()
     if not app.is_file():
@@ -490,6 +688,7 @@ def cmd_sign_off(args: argparse.Namespace) -> int:
         annotator = check_annotator_id(args.annotator)
     except ValueError as exc:
         raise Refused(f"--annotator: {exc} Nothing was written.") from exc
+    check_queue(project)
     clips = clip_files(project)
     ann_dir = project / ANNOTATIONS_DIR / annotator
     known = [k for k in args.clips if k in clips]
@@ -529,6 +728,7 @@ def cmd_progress(args: argparse.Namespace) -> int:
     project = _project(args.dir)
     cfg = _load(config_path(args.config, project))
     annotator = _annotator(args.annotator, cfg)
+    check_queue(project)
     clips = clip_files(project)
     queue = _queue(project, clips)
     a = cfg["assignment"]
@@ -603,8 +803,9 @@ def cmd_pack(args: argparse.Namespace) -> int:
         annotator = check_annotator_id(args.annotator)
     except ValueError as exc:
         raise Refused(f"--annotator: {exc}") from exc
+    check_queue(project)
     out = Path(args.out).expanduser() if args.out else project / RETURNS_DIR
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    stamp = datetime.now(UTC).strftime(PACK_STAMP)
     archive, names = package_return(project / ANNOTATIONS_DIR / annotator,
                                     project / ANNOTATIONS_DIR / REVIEW_LEDGER, out, annotator,
                                     stamp)
@@ -709,6 +910,16 @@ def _positive_int(text: str) -> int:
     return n
 
 
+def _seed(text: str) -> int:
+    try:
+        n = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a whole number, got {text!r}") from None
+    if n < 0:
+        raise argparse.ArgumentTypeError(f"expected a whole number >= 0, got {n}")
+    return n
+
+
 def _port(text: str) -> int:
     n = _positive_int(text)
     if n > 65535:
@@ -740,13 +951,39 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("init", parents=[common], help="start a project folder",
                        description="Write a starter project: config.yaml, an empty queue, "
-                                   "clips/ and annotations/ folders, and a README. Never "
+                                   "clips/ and annotations/ folders, and a README. With "
+                                   "--review, a review project instead: config.yaml, clips/ "
+                                   "and proposals/ folders, a candidates.csv with just its "
+                                   "header, and a README saying what a detector writes. Never "
                                    "replaces a file.")
     p.add_argument("dir", nargs="?", default=".", metavar="DIR",
                    help="the folder to create or fill (default: the current folder)")
     p.add_argument("--annotators", metavar="IDS",
-                   help="comma-separated annotator ids to write into the roster, e.g. a1,a2")
+                   help="comma-separated annotator or reviewer ids to write into the roster, "
+                        "e.g. a1,a2")
+    p.add_argument("--review", action="store_true",
+                   help="start a project for reviewing a detector's proposals")
     p.set_defaults(func=cmd_init)
+
+    p = sub.add_parser("queue", parents=[common], help="write the marking queue from the clips",
+                       description="Write annotation_queue.csv listing every clip in clips/, "
+                                   "numbered from 1, and record the order and seed in "
+                                   "annotation_queue.json. Refuses once marking has started, "
+                                   "and never replaces a queue that lists clips or its record: "
+                                   "to start over before anyone marks, delete both yourself.",
+                       epilog="Random order is the default because under assignment.rule "
+                              "prefix:N everyone but the coverage annotator gets the first N "
+                              "rows. In random order those rows are a random sample of the "
+                              "clips; in name order they are whichever clips sort first.")
+    p.add_argument("--dir", required=True, metavar="DIR", help="the project folder")
+    p.add_argument("--order", choices=QUEUE_ORDERS, default="random",
+                   help="random (default): a seeded shuffle; name: sorted by clip key, as text")
+    p.add_argument("--seed", type=_seed, metavar="N",
+                   help="seed for the random order (default: assignment.queue_seed)")
+    p.add_argument("--config", metavar="FILE",
+                   help=f"settings file (default: DIR/{CONFIG_FILE} if it exists, else the "
+                        "packaged defaults)")
+    p.set_defaults(func=cmd_queue)
 
     p = sub.add_parser("mark", parents=[common], help="open the marking app",
                        description="Open the marking app in the browser for one annotator.")
