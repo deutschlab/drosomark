@@ -18,7 +18,8 @@ from drosomark._io import atomic_csv
 from drosomark.protocol.names import check_clip_key
 from drosomark.schema import LabelClass, LabelSchema
 
-COLUMNS = ["name", "start_seconds", "stop_seconds", "channel"]
+CHANNEL = "channel"
+COLUMNS = ["name", "start_seconds", "stop_seconds", CHANNEL]
 ANNOTATION_SUFFIX = "_annotations.csv"
 # Round-trip tolerance for n / fs read back as a sample: the larger of a floor and a few float
 # steps at n, since the float error grows with n.
@@ -338,21 +339,23 @@ def read_marks(path: str | Path, fs: int, schema: LabelSchema, n_channels: int,
                n_samples: int | None = None) -> Marks:
     """Resume a clip from its file; a missing or header-only file gives no marks.
 
-    Refused: a missing column, a placeholder row, a channel that is negative, not whole or out of
-    range, an unknown name, a time off the sample grid, a point with stop != start, an interval with
-    stop <= start, a repeated mark, and a mark outside the clip (the end checked given `n_samples`).
+    Refused: a header without every column (a header-only file may lack `channel`), a placeholder
+    row, a channel that is negative, not whole or out of range, an unknown name, a time off the
+    sample grid, a point with stop != start, an interval with stop <= start, a repeated mark, and
+    a mark outside the clip (the end checked given `n_samples`).
     """
     path = Path(path)
     marks = Marks(fs=fs, schema=schema, n_channels=n_channels)
     if not path.exists():
         return marks
     df = _read_csv(path)
+    missing = [c for c in COLUMNS if c not in df.columns]
+    # A header-only template without `channel` holds no mark, so it reads as no marks.
+    if missing and (missing != [CHANNEL] or not df.empty):
+        raise ValueError(f"{path}: its header has no {missing} column(s), so it was not written "
+                         f"by this tool. A marks file starts with the line {','.join(COLUMNS)}.")
     if df.empty:
         return marks
-    missing = [c for c in COLUMNS if c not in df.columns]
-    if missing:
-        raise ValueError(f"{path}: has marks but no {missing} column(s), so it was not written "
-                         "by this tool")
     if df["start_seconds"].isna().any():
         raise ValueError(f"{path}: has rows with no start time (placeholder rows), so it was not "
                          "written by this tool")

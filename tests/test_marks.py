@@ -140,6 +140,16 @@ def test_a_file_with_missing_columns_or_placeholder_rows_is_refused_with_a_reaso
         read(_file(tmp_path, body, header=""))
 
 
+@pytest.mark.parametrize("header", ["not,a,marks\n", "name,start,stop,channel\n",
+                                    "start_seconds,stop_seconds,channel\n", "channel\n"])
+def test_a_header_only_file_with_the_wrong_header_is_refused_not_read_as_no_marks(tmp_path,
+                                                                                  header):
+    p = _file(tmp_path, "", header=header)
+    with pytest.raises(ValueError, match=r"its header has no .* name,start_seconds,stop_seconds,"
+                                         r"channel"):
+        read(p)
+
+
 def test_a_zero_byte_file_is_refused_on_resume_not_read_as_no_marks(tmp_path):
     p = tmp_path / "a.csv"
     p.write_bytes(b"")

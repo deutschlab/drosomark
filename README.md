@@ -1,58 +1,82 @@
 # drosomark
 
-Two annotation tools for multichannel recordings of Drosophila courtship song.
+Annotation tools for multichannel recordings of Drosophila courtship song, or any other
+recording with point and interval events.
 
-- **Mark**: an annotator marks every pulse and sine bout by hand, from scratch. The tool never
-  proposes or moves a mark, every mark is stored at the exact sample clicked, and each sign-off is
-  stamped with the version of the written marking rules it was made under. Use it for a test set.
-- **Review**: a detector proposes pulses and sine bouts, and a person accepts, adjusts or rejects
-  them. Once every clip of a group is decided, a spot-check pass re-checks them in a fixed seeded
-  random order and judges the group at fixed checkpoints, with an exact upper bound on the share
-  of its decided clips that are wrong; a group checked in full gets its exact share instead. A
-  group that fails is checked again in a new round, once the failed round's clips are decided
-  again. Each round spends half the error the round before it could, so all rounds together
-  stay within the configured level. Use it for a training set.
+- **Mark**: an annotator marks every event by hand, from scratch. The tool never proposes or
+  moves a mark, and stores each one at the exact sample clicked. Use it for a test set.
+- **Review**: a detector proposes events, and a reviewer accepts, fixes or rejects each clip.
+  Use it for a training set.
+- **Spot-check**: the review app re-checks a seeded random sample of the decisions and judges
+  each group at fixed checkpoints, placed with exact binomial arithmetic so that a group whose
+  share of wrong clips is at the tolerance is called clean with a known, small probability.
+- **A versioned protocol**: every sign-off records the version and hash of the written marking
+  rules it was made under, and each session logs the exact tool that made the marks.
 
-Both work on any number of channels and any sample rate, and read their settings from one YAML file.
+Both apps run in the browser, on any number of channels and any sample rate, with label classes
+and settings from one YAML file.
 
-Pre-release: the commands and file formats may still change, and there is no licence yet, so
-ask before reusing the code.
+**Pre-release.** The commands and file formats may still change, and there is no licence yet,
+so ask before reusing the code.
 
 ## Install
 
-From a copy of this repository:
+From a copy of this repository, with Python 3.11 or later:
 
 ```bash
-pip install ".[app]"          # ".[app,hdf5]" to read .h5 clips too
+pip install ".[app]"
+pip install ".[app,hdf5]"
 ```
 
-## Review, in short
+The second line adds reading `.h5` clips.
 
-A review project is a folder with `clips/`, `candidates.csv` (one `clip_key` per row, plus any
-group, cluster or bucket columns the settings name) and `proposals/<clip_key>_proposals.csv`,
-which a detector writes as `name,start_seconds,stop_seconds[,channel]`.
+## Mark: five minutes on the practice set
+
+Copy the practice set first: the app writes your marks into the folder it opens.
 
 ```bash
-drosomark review --dir <folder> --reviewer <id>     # decide clips, then spot-check them
-drosomark audit-report --dir <folder>               # the spot-check's result per group
-drosomark export --dir <folder> --out <new folder>  # the clips that train, with manifest.csv
+cp -r examples/practice my_practice
+drosomark mark --dir my_practice --annotator trainee
 ```
 
-Decisions, verdicts and the marks they write are saved as you go under `review/`. The export's
-`manifest.csv` carries the group, cluster and bucket columns, blind ones included: it is for
-training, not for the reviewer.
+Mark the pulses and sine bouts in each clip, tick each class as checked, and sign the clip off.
+Then compare your marks in `my_practice/annotations/trainee/` with `my_practice/answers.csv`.
 
-To try it on the synthetic practice set, copy it first, since the app writes `review/` into the
-folder it reviews:
+## Review: five minutes on the practice set
 
 ```bash
 cp -r examples/review_demo my_review_demo
 drosomark review --dir my_review_demo --reviewer trainee
+drosomark audit-report --dir my_review_demo
+drosomark export --dir my_review_demo --out my_training_set
 ```
 
-`examples/make_review_demo.py` writes the practice set again. To start the app by double-click,
-copy `scripts/launch_review.command` (macOS), `launch_review.sh` (Linux) or `launch_review.bat`
-(Windows) into the project folder, with a `REVIEWER.txt` that holds the reviewer id.
+Fix the proposed marks and decide each clip, then switch to the spot-check in the sidebar.
+`audit-report` prints the spot-check's result, and `export` copies the clips that
+train, with a `manifest.csv`.
+
+`examples/other_rig` is a third practice set, for a different rig: one channel at 44.1 kHz with
+its own classes, `click` and `trill`. Each example has a `make_*.py` script in `examples/` that
+writes it again.
+
+## Your own project
+
+```bash
+drosomark init my_project --annotators a1,a2
+drosomark check-config my_project/config.yaml --rate 10000
+drosomark progress --dir my_project --annotator a1
+drosomark pack --dir my_project --annotator a1
+```
+
+## Documentation
+
+- [Adapting drosomark to your rig](docs/configuration.md): channels, sample rate, clip
+  formats, label classes, keys and every setting.
+- [Marking clips by hand](docs/marking.md): the guide for annotators.
+- [Reviewing a detector's proposals](docs/reviewing.md): the guide for reviewers.
+- [The spot-check](docs/spot-check.md): the method, for a methods section.
+- [Plugging in a detector](docs/detector-proposals.md): what a detector writes.
+- [File formats](docs/file-formats.md): every file read and written.
 
 ## Development
 
@@ -60,4 +84,8 @@ copy `scripts/launch_review.command` (macOS), `launch_review.sh` (Linux) or `lau
 uv venv --python 3.12 .venv
 uv pip install -e ".[app,hdf5,dev]"
 .venv/bin/pytest
+python scripts/build_docs.py
 ```
+
+`scripts/build_docs.py` rewrites the parts of `docs/` generated from the code: the settings
+reference, the key tables and the checkpoint table. A test fails when any of them is stale.

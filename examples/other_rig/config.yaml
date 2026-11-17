@@ -1,0 +1,35 @@
+# Settings for a one-channel, 44.1 kHz rig with its own label classes.
+classes:
+  - {name: click, kind: point,    hotkey: L, span_s: 0.01, colour: "#0072b2"}
+  - {name: trill, kind: interval, hotkey: T, span_s: 0.1,  colour: "#cc79a7"}
+channels:
+  count: 1
+  names: [mic]
+mains_fundamental_hz: 60.0
+convention:
+  path: convention.md
+assignment:
+  annotators: [trainee]
+marking:
+  spans_s: [0.75, 0.25, 0.1, 0.05, 0.01]
+  context_strip_s: 0.25
+  interval_context_strip_s: 0.75
+  audio_context_s: 0.5
+display:
+  point_band_hz: [2000.0, 8000.0]
+  axis_ticks_hz: [1000.0, 2000.0, 4000.0, 8000.0]
+  spectrogram:
+    point:    {window_s: 0.002, overlap_frac: 0.75, fmin_hz: 1000.0, fmax_hz: 10000.0}
+    interval: {window_s: 0.008, overlap_frac: 0.75, fmin_hz: 500.0,  fmax_hz: 5000.0}
+review:
+  spectrogram_ceiling_hz: 12000.0
+  interval_panel_hz: [1000.0, 4000.0]
+  envelope:
+    point_band_hz: [3000.0, 6000.0]
+    interval_band_hz: [1500.0, 2500.0]
+# Small so that three clips are enough for the spot-check to reach a result. A real project
+# keeps the default audit settings.
+audit:
+  conf: 0.8
+  tolerance: 0.5
+  min_audited: 1

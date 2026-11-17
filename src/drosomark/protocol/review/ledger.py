@@ -5,7 +5,8 @@ Inside the project folder::
     review/decisions.csv                    one row per decision, append-only
     review/audit.csv                        one row per spot-check verdict, append-only
     review/spot_order.csv                   each spot-check round's fixed order, append-only
-    review/spot_rounds.csv                  one row per spot-check round started after the first
+    review/spot_rounds.csv                  one row per spot-check round, with the settings it
+                                            is judged by
     review/accepted/<clip_key>_annotations.csv   the marks a decision wrote
     review/review_tool.log                  the tool-version log
 
@@ -39,6 +40,7 @@ from drosomark.protocol import marks as mk
 from drosomark.protocol.review.candidates import proposals_path
 from drosomark.protocol.review.vocabulary import (
     ACCEPT,
+    GOOD,
     REJECT,
     UNCERTAIN,
     Decision,
@@ -73,7 +75,14 @@ ROUND_COLUMN = "round"
 FIRST_ROUND = 1
 _AUDIT_REQUIRED = tuple(c for c in AUDIT_COLUMNS if c != ROUND_COLUMN)
 ORDER_COLUMNS = ("stratum", "round", "position", "clip_key", "decision_id", "frozen_utc")
-ROUND_COLUMNS = ("stratum", "round", "started_utc", "reviewer")
+RULE_COLUMNS = ("conf", "tolerance", "max_slips", "min_audited", "seed", "n_boot", "checkpoints")
+# `settings` holds the round's whole stored settings as JSON (see `audit.round_settings`).
+SETTINGS_COLUMN = "settings"
+ROUND_COLUMNS = ("stratum", "round", "started_utc", "reviewer", "opened_by", *RULE_COLUMNS,
+                 SETTINGS_COLUMN)
+# The columns a rounds file must have; a round with no settings columns is judged by the config.
+_ROUND_REQUIRED = ROUND_COLUMNS[:4]
+FIRST, NOT_CLEAN_BEFORE, COVERAGE = "first", "not clean", "coverage"
 
 
 class DecisionConflict(RuntimeError):
@@ -379,14 +388,16 @@ def record_verdict(paths: ReviewPaths, clip_key: str, verdict: str, *,
     return {k: "" if v is None else str(v) for k, v in row.items()}
 
 
-def undo_last_verdict(paths: ReviewPaths, reviewer: str,
-                      seen_id: str | None = None) -> str | None:
+def undo_last_verdict(paths: ReviewPaths, reviewer: str, seen_id: str | None = None,
+                      before: Callable[[Mapping[str, str]], None] | None = None) -> str | None:
     """Remove `reviewer`'s last verdict row; its clip key, or None when they have none.
 
     Refused with DecisionConflict, with nothing removed: `seen_id` given and not the id of that
-    row; the clip decided again or reopened since the decision the verdict judged, so a slip that
-    was found and fixed stays on record; and a verdict from an earlier spot-check round of its
-    stratum. Other reviewers' rows are never removed.
+    row; a verdict other than Good, since taking back a verdict that counts as wrong could only
+    make the result less cautious; the clip decided again or reopened since the decision the
+    verdict judged; and a verdict from an earlier spot-check round of its stratum. `before(row)`
+    runs under the lock just before the row is removed, and may refuse too. Other reviewers' rows
+    are never removed.
     """
     with spot_lock(paths):
         df = read_log(paths.audit, _AUDIT_REQUIRED)
@@ -399,6 +410,10 @@ def undo_last_verdict(paths: ReviewPaths, reviewer: str,
             raise DecisionConflict("your verdicts changed in another window since this screen "
                                    "read them, so nothing was undone. Look again, then undo.")
         key = str(row["clip_key"])
+        if str(row["verdict"]) != GOOD:
+            raise DecisionConflict("only a Good can be undone. A verdict that counts as wrong "
+                                   "stays on record: if it was a mistake, it only makes the "
+                                   "result more cautious.")
         if last_row_id(read_decisions(paths), key) != str(row["decision_id"]):
             raise DecisionConflict("the clip of your last verdict was decided again since that "
                                    "verdict, so the verdict stays: it records what the check "
@@ -407,6 +422,8 @@ def undo_last_verdict(paths: ReviewPaths, reviewer: str,
         if round_number(row.get(ROUND_COLUMN)) != read_rounds(paths).get(stratum, FIRST_ROUND):
             raise DecisionConflict("your last verdict belongs to an earlier spot-check round, "
                                    "which stays on record as it was.")
+        if before is not None:
+            before({k: str(v) for k, v in row.items()})
         atomic_csv(df.drop(index=last), paths.audit)
         return key
 
@@ -433,8 +450,8 @@ def read_verdicts(paths: ReviewPaths) -> pd.DataFrame | None:
 
 
 def read_rounds(paths: ReviewPaths) -> dict[str, int]:
-    """The current spot-check round of each stratum that has started a second one."""
-    df = read_log(paths.rounds, ROUND_COLUMNS)
+    """The current spot-check round of each stratum with a row in the rounds file."""
+    df = read_log(paths.rounds, _ROUND_REQUIRED)
     out: dict[str, int] = {}
     for _, r in (df.iterrows() if df is not None else ()):
         s = str(r["stratum"])
@@ -479,12 +496,33 @@ def append_order(paths: ReviewPaths, stratum: str, round_no: int,
     return len(new)
 
 
-def append_round(paths: ReviewPaths, stratum: str, round_no: int, reviewer: str) -> None:
-    """Record that a stratum's spot-check round `round_no` started. The caller holds
-    `spot_lock`."""
-    df = read_log(paths.rounds, ROUND_COLUMNS)
-    row = {"stratum": stratum, "round": str(round_no), "started_utc": _now(),
-           "reviewer": reviewer}
+def read_round_rows(paths: ReviewPaths) -> dict[tuple[str, int], dict[str, str]]:
+    """Per (stratum, round), the first row of the rounds file that holds the round's rule, with
+    `settings` taken from the first row of the round that holds them."""
+    df = read_log(paths.rounds, _ROUND_REQUIRED)
+    out: dict[tuple[str, int], dict[str, str]] = {}
+    stored: dict[tuple[str, int], str] = {}
+    for _, r in (df.iterrows() if df is not None else ()):
+        sr = (str(r["stratum"]), round_number(r["round"]))
+        if str(r.get("checkpoints", "") or "").strip():
+            out.setdefault(sr, {k: str(v) for k, v in r.items()})
+        if str(r.get(SETTINGS_COLUMN, "") or "").strip():
+            stored.setdefault(sr, str(r[SETTINGS_COLUMN]))
+    for sr, row in out.items():
+        row[SETTINGS_COLUMN] = stored.get(sr, "")
+    return out
+
+
+def append_round(paths: ReviewPaths, stratum: str, round_no: int, reviewer: str,
+                 rule: Mapping[str, str] | None = None, opened_by: str = "",
+                 settings: str = "") -> None:
+    """Record a stratum's spot-check round `round_no`, with the rule and the settings it is
+    judged by and why it was opened. A row with settings and no rule adds the settings to a
+    round that has none. The caller holds `spot_lock`."""
+    df = read_log(paths.rounds, _ROUND_REQUIRED)
+    row = {**dict.fromkeys(ROUND_COLUMNS, ""), **(rule or {}), "stratum": stratum,
+           "round": str(round_no), "started_utc": _now(), "reviewer": reviewer,
+           "opened_by": opened_by, SETTINGS_COLUMN: settings}
     atomic_csv(_with_row(df, row, ROUND_COLUMNS), paths.rounds)
 
 
@@ -502,11 +540,14 @@ def verdict_stamps(paths: ReviewPaths, clip_path: str | Path, clip_key: str,
             "annotation_stamp": file_stamp(paths.annotation(clip_key)), "decision_id": decision_id}
 
 
-__all__ = ["ACCEPTED_DIR", "AUDIT_COLUMNS", "AUDIT_FILE", "DECISIONS_FILE", "DECISION_COLUMNS",
-           "DecisionConflict", "FIRST_ROUND", "MISSING", "ORDER_COLUMNS", "ORDER_FILE", "REJECT",
-           "REVIEW_DIR", "ROUNDS_FILE", "ROUND_COLUMN", "ROUND_COLUMNS", "ReviewPaths", "TOOL_LOG",
+__all__ = ["ACCEPTED_DIR", "AUDIT_COLUMNS", "AUDIT_FILE", "COVERAGE", "DECISIONS_FILE",
+           "DECISION_COLUMNS", "DecisionConflict", "FIRST", "FIRST_ROUND", "NOT_CLEAN_BEFORE",
+           "RULE_COLUMNS", "MISSING", "ORDER_COLUMNS", "ORDER_FILE", "REJECT",
+           "REVIEW_DIR", "ROUNDS_FILE", "ROUND_COLUMN", "ROUND_COLUMNS", "ReviewPaths",
+           "SETTINGS_COLUMN", "TOOL_LOG",
            "append_order", "append_round", "check_decision_marks", "decision_stamps",
            "file_stamp", "last_own_id", "last_row_id", "latest_live", "live_rows",
-           "read_decisions", "read_log", "read_orders", "read_rounds", "read_verdicts",
+           "read_decisions", "read_log", "read_orders", "read_round_rows", "read_rounds",
+           "read_verdicts",
            "record_decision", "record_verdict", "reopen", "round_number", "spot_lock",
            "stamp_matches", "undo_last_decision", "undo_last_verdict", "verdict_stamps"]

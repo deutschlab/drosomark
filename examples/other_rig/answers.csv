@@ -1,0 +1,7 @@
+clip_key,decision,name,start_seconds,stop_seconds,channel
+other-01,accept,click,0.1,0.1,0
+other-01,accept,click,0.18,0.18,0
+other-01,accept,click,0.26,0.26,0
+other-01,accept,click,0.34,0.34,0
+other-02,accept,trill,0.2,0.55,0
+other-03,reject,,,,

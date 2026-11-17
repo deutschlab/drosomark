@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -108,14 +108,7 @@ def read_candidates(path: str | Path, cfg: Config, clip_set: Iterable[str]) -> C
     if dup.any():
         raise ValueError(f"{path}: row {int(np.flatnonzero(dup)[0]) + 2} repeats a clip_key, so "
                          "one clip would be reviewed twice")
-    for setting in ("audit.group_column", "audit.cluster_column", "audit.bucket_column"):
-        col = named[setting]
-        if col is None:
-            continue
-        blank = t.index[t[col].str.strip() == ""].tolist()
-        if blank:
-            raise ValueError(f"{path}: row {blank[0] + 2} has a blank {col!r} ({setting}); every "
-                             "clip needs one")
+    _check_grouping(t, {s: named[s] for s in GROUPING_SETTINGS}, str(path))
     if CHANNEL_COLUMN in t.columns:
         cells = t[CHANNEL_COLUMN].str.strip()
         bad = t.index[(cells != "") & ~cells.str.fullmatch(r"\d+")].tolist()
@@ -125,6 +118,37 @@ def read_candidates(path: str | Path, cfg: Config, clip_set: Iterable[str]) -> C
     return Candidates(table=t.set_index("clip_key", drop=False), group_column=a["group_column"],
                       cluster_column=a["cluster_column"], bucket_column=a["bucket_column"],
                       note_column=r["note_column"], blind_columns=tuple(a["blind_columns"]))
+
+
+GROUPING_SETTINGS = ("audit.group_column", "audit.cluster_column", "audit.bucket_column")
+
+
+def _check_grouping(t: pd.DataFrame, named: Mapping[str, str | None], where: str) -> None:
+    for setting, col in named.items():
+        if col is None:
+            continue
+        if col not in t.columns:
+            raise ValueError(f"{setting} names the column {col!r}, which {where} does not have "
+                             f"(its columns are {list(t.columns)})")
+        blank = t.index[t[col].str.strip() == ""].tolist()
+        if blank:
+            raise ValueError(f"{where}: row {blank[0] + 2} has a blank {col!r} ({setting}); every "
+                             "clip needs one")
+
+
+def regroup(cands: Candidates, audit: Mapping[str, object], where: str) -> Candidates:
+    """The candidates grouped by the group, cluster and bucket columns of `audit` (one round's
+    stored `audit` settings). Columns blind in either stay blind. Refused as in
+    `read_candidates`: a named column that is missing or has a blank cell. `where` names the
+    round in messages."""
+    cols = {s: audit.get(s.split(".")[1]) for s in GROUPING_SETTINGS}
+    cols = {s: None if c is None else str(c) for s, c in cols.items()}
+    _check_grouping(cands.table.reset_index(drop=True), cols,
+                    f"{CANDIDATES_FILE} (as {where} groups it)")
+    blind = tuple(sorted({*cands.blind_columns, *map(str, audit.get("blind_columns") or ())}))
+    return replace(cands, group_column=cols["audit.group_column"],
+                   cluster_column=cols["audit.cluster_column"],
+                   bucket_column=cols["audit.bucket_column"], blind_columns=blind)
 
 
 # ------------------------------------------------------------------------- order and keys

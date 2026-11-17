@@ -18,6 +18,7 @@ from test_review_library import (
     marks,
     project,
     report,
+    shown,
     stratum,
 )
 
@@ -30,7 +31,12 @@ from drosomark.protocol.review import training as tr
 from drosomark.protocol.review import vocabulary as vo
 from drosomark.protocol.review.candidates import Candidates
 from drosomark.protocol.review.project import FOUND_WRONG_REASON, ReviewProject
-from drosomark.stats.bounds import checkpoints, false_clean_probability, round_alpha
+from drosomark.stats.bounds import (
+    checkpoints,
+    clopper_pearson_upper,
+    false_clean_probability,
+    round_alpha,
+)
 
 ACCEPT_P = vo.Decision("accept", ("pulse",))
 GATED = {**SMALL, "training": {"hold_strata": ["accepted"]}}
@@ -209,7 +215,8 @@ def test_the_order_is_fixed_at_the_first_verdict_and_never_reflows(tmp_path):
     _decided(rp, n_accept=8, n_reject=4)
     acc = stratum(rp, "accepted")
     assert not rp.paths.order.exists(), "nothing is fixed before a verdict or a look"
-    first = rp.order(acc, rp.state())
+    assert rp.order(acc, rp.state()) == [], "no place is read before it is fixed"
+    first = shown(rp)
     assert first == au.audit_order(rp.cands.keys[:8], rp.cfg)
     check(rp, first[0], "good")
     assert list(lg.read_orders(rp.paths)[("accepted", 1)]) == first
@@ -250,9 +257,9 @@ def test_a_clip_decided_again_after_it_entered_the_order_takes_no_verdict(tmp_pa
     assert group_order(rp, "A")[0] == k
 
 
-def test_a_round_that_is_not_clean_stays_not_clean(tmp_path):
-    """Nothing later in the round reorders the clips, so the result stands: not clean is
-    final for the round, whatever is decided or checked after it."""
+def test_a_round_that_is_not_clean_stays_not_clean_until_a_census(tmp_path):
+    """Nothing later in the round reorders the clips, so a not-clean checkpoint stands, whatever
+    is decided after it, until every clip in the order is checked: that census settles it."""
     rp = _many(tmp_path, 14, groups=("A",), settings=SMALL)
     _decided(rp, n_accept=10, n_reject=4)
     seq = group_order(rp, "A")
@@ -260,12 +267,25 @@ def test_a_round_that_is_not_clean_stays_not_clean(tmp_path):
         check(rp, k, "not_song" if i < 3 else "good")
     assert report(rp).groups["A"].state == au.NOT_CLEAN
     _decide_again(rp, rp.cands.keys[10:])
-    for k in seq[8:]:
-        check(rp, k, "good")
+    check(rp, seq[8], "good")
     rep = report(rp)
     assert rep.groups["A"].state == au.NOT_CLEAN and rep.failed and not rep.passed
     assert group_order(rp, "A") == seq
-    assert "final for the round" in "\n".join(au.report_lines(rep))
+    text = "\n".join(au.report_lines(rep))
+    assert ("a result that is not clean is final for the round, unless every clip in that "
+            "group's order is then checked with a verdict") in text
+    check(rp, seq[9], "good")
+    ga = report(rp).groups["A"]
+    assert ga.census and ga.state == au.CLEAN and (ga.flagged, ga.counted) == (3, 10)
+
+
+def test_a_census_of_wrong_clips_at_the_tolerance_is_not_clean(tmp_path):
+    rp = _many(tmp_path, 10, groups=("A",), settings=SMALL)
+    _decided(rp, n_accept=10)
+    for i, k in enumerate(group_order(rp, "A")):
+        check(rp, k, "not_song" if i in (0, 2, 4, 6, 8) else "good")
+    ga = report(rp).groups["A"]
+    assert ga.census and ga.flagged / ga.counted == 0.5 and ga.state == au.NOT_CLEAN
 
 
 # =============================================================== P5: no flip on growth
@@ -324,7 +344,8 @@ def test_no_order_is_fixed_or_shown_until_the_group_pile_is_closed(tmp_path):
             "yet.") in text
     decide(rp, keys[-1], vo.Decision("uncertain"))
     st = rp.state()
-    assert rp.order(acc, st) == au.audit_order(keys[:-1], rp.cfg)
+    assert rp.order(acc, st) == []
+    assert shown(rp) == au.audit_order(keys[:-1], rp.cfg)
     assert report(rp).coverage == au.Coverage()
     table = rp.training_table(st).set_index("clip_key")
     assert table.at[keys[-1], "status"] == "uncertain" and not table.at[keys[-1], "trains"]
@@ -339,18 +360,20 @@ def test_only_a_group_whose_pile_is_closed_is_ordered(tmp_path):
         decide(rp, k, ACCEPT_P, marks([("pulse", 4000, 2)]))
     acc = stratum(rp, "accepted")
     st = rp.state()
-    assert sorted(rp.order(acc, st)) == sorted(a)
+    assert rp.order(acc, st) == []
+    assert sorted(shown(rp)) == sorted(a)
     assert rp.coverage(acc, st) == au.Coverage(waiting=2, undecided=2)
     for k in group_order(rp, "A"):
         check(rp, k, "good")
     rep = report(rp)
-    assert set(rep.groups) == {"A"} and rep.passed
+    assert set(rep.groups) == {"A"} and rep.clean_so_far
+    assert rep.open_groups == {"B": 2} and not rep.passed, "an open group blocks a pass"
     table = rp.training_table(rp.state()).set_index("clip_key")
     assert set(table.loc[a, "status"]) == {"accepted"}, "no gate, so the covered clips train"
     for k in b[2:]:
         decide(rp, k, vo.Decision("reject"))
     st = rp.state()
-    assert rp.order(acc, st)[:len(a)] == group_order(rp, "A")
+    assert shown(rp)[:len(a)] == group_order(rp, "A")
     assert set(report(rp).groups) == {"A", "B"} and not report(rp).passed
 
 
@@ -418,10 +441,11 @@ def test_a_skip_counts_as_wrong_and_stays_wrong_for_the_round(tmp_path):
 # =============================================================== P4, D3: rounds
 
 def _fail_round_one(tmp_path):
+    """3 wrong among the first 8 of 10: not clean at the last checkpoint, and no census."""
     rp = _many(tmp_path, 10, groups=("A",), settings=GATED)
     _decided(rp, n_accept=10)
     seq = group_order(rp, "A")
-    for i, k in enumerate(seq):
+    for i, k in enumerate(seq[:8]):
         check(rp, k, "not_song" if i < 3 else "good")
     return rp, seq
 
@@ -466,7 +490,12 @@ def test_the_gate_reopens_only_through_a_new_round(tmp_path):
     assert {k for k in seq if status[k] == "held"} == unchecked_slips, \
         "a slip decided again with the same marks trains only once a later round finds it good"
     assert {k for k in seq if status[k] == "accepted"} == set(seq) - unchecked_slips
-    for k in unchecked_slips:
+    last = max(second.index(k) for k in unchecked_slips)
+    out_of_order = second[last]
+    check(rp, out_of_order, "good")
+    status = rp.training_table(rp.state()).set_index("clip_key")["status"]
+    assert status[out_of_order] == "held", "a Good out of order does not count, so it stays held"
+    for k in second[5:last]:
         check(rp, k, "good")
     assert set(rp.training_table(rp.state())["status"]) == {"accepted"}
     assert "open, round 2 of the stratum is clean" in rp.gate_lines(st)[0]
@@ -537,15 +566,46 @@ def test_a_new_round_covers_the_clips_a_clean_round_left_out_and_spends_its_own_
     assert rp.start_round(acc, "r1") == 2
     st = rp.state()
     rep = report(rp)
-    assert sorted(rp.order(acc, st)) == sorted(rp.cands.keys)
+    assert sorted(shown(rp)) == sorted(rp.cands.keys)
     assert rep.coverage == au.Coverage() and not rep.passed
     assert rep.rungs == au.audit_checkpoints(rp.cfg, 2) != au.audit_checkpoints(rp.cfg, 1)
     assert rep.alpha == pytest.approx(0.1) and rep.false_clean <= rep.alpha
-    assert set(rp.training_table(st)["status"]) == {"held"}
+    status = rp.training_table(st).set_index("clip_key")["status"]
+    early = rp.cands.keys[:8]
+    assert set(status[early]) == {"accepted"}, "round 1 was clean for these, so they stay out"
+    assert set(status[late]) == {"held"}
+    assert "the 8 clip(s) round 1 covered keep training" in rp.gate_lines(st)[0]
     for k in group_order(rp, "A")[:5]:
         check(rp, k, "good")
     assert report(rp).passed
     assert set(rp.training_table(rp.state())["status"]) == {"accepted"}
+
+
+def test_a_coverage_round_that_fails_holds_the_whole_stratum_again(tmp_path):
+    rp = _many(tmp_path, 12, groups=("A",), settings=GATED)
+    _decided(rp, n_accept=8, n_reject=4)
+    acc = stratum(rp, "accepted")
+    for k in group_order(rp, "A")[:4]:
+        check(rp, k, "good")
+    _decide_again(rp, rp.cands.keys[8:])
+    rp.start_round(acc, "r1")
+    assert rp.state().opened_by[("accepted", 2)] == lg.COVERAGE
+    for i, k in enumerate(group_order(rp, "A")[:9]):
+        check(rp, k, "not_song" if i < 3 else "good")
+    st = rp.state()
+    assert report(rp).failed and rp.carried(acc, st)
+    assert set(rp.training_table(st)["status"]) <= {"held", "spot_check_failed"}
+    assert "closed, 12 clip(s) held until round 2 of the stratum is clean." in \
+        rp.gate_lines(st)[0]
+
+
+def test_a_round_opened_after_a_failure_carries_nothing(tmp_path):
+    rp, seq = _fail_round_one(tmp_path)
+    _decide_again(rp, seq)
+    acc = stratum(rp, "accepted")
+    rp.start_round(acc, "r1")
+    st = rp.state()
+    assert st.opened_by[("accepted", 2)] == lg.NOT_CLEAN_BEFORE and rp.carried(acc, st) == set()
 
 
 def test_a_log_written_before_rounds_reads_as_round_one(tmp_path):
@@ -658,23 +718,69 @@ def test_verdict_undo_is_refused_once_the_clip_was_decided_again(tmp_path):
     rp = _many(tmp_path, 6, groups=("A",))
     _decided(rp, n_accept=6)
     k = group_order(rp, "A")[0]
-    check(rp, k, "not_song")
+    check(rp, k, "good")
     decide(rp, k, vo.Decision("reject"))
     with pytest.raises(lg.DecisionConflict, match="decided again since that verdict"):
         lg.undo_last_verdict(rp.paths, "r1")
-    assert rp.state().slips == {"accepted": {k}}
     lg.reopen(rp.paths, k)
     with pytest.raises(lg.DecisionConflict, match="decided again since that verdict"):
         lg.undo_last_verdict(rp.paths, "r1")
 
 
-def test_verdict_undo_still_takes_back_a_mis_click_on_the_same_decision(tmp_path):
+@pytest.mark.parametrize("verdict", ["not_song", "pulse_off", "missed_sine", "skip"])
+def test_a_verdict_that_counts_as_wrong_cannot_be_undone(tmp_path, verdict):
+    """Taking back a wrong could only make the result less cautious."""
     rp = _many(tmp_path, 6, groups=("A",))
     _decided(rp, n_accept=6)
     k = group_order(rp, "A")[0]
-    check(rp, k, "not_song")
-    assert lg.undo_last_verdict(rp.paths, "r1") == k
-    assert rp.state().slips == {}
+    check(rp, k, verdict)
+    with pytest.raises(lg.DecisionConflict, match="only a Good can be undone.*more cautious"):
+        rp.undo_last_verdict("r1")
+    with pytest.raises(lg.DecisionConflict, match="only a Good can be undone"):
+        lg.undo_last_verdict(rp.paths, "r1")
+    assert len(pd.read_csv(rp.paths.audit)) == 1
+
+
+def test_a_slip_then_undo_then_good_cannot_turn_a_failed_round_clean(tmp_path):
+    """The review's path: a slip fails the round; undo is refused, so a Good cannot replace it."""
+    rp = _many(tmp_path, 3, groups=("A",))
+    _decided(rp, n_accept=3)
+    o = group_order(rp, "A")
+    check(rp, o[0], "good")
+    check(rp, o[1], "good")
+    check(rp, o[2], "not_song")
+    assert report(rp).failed
+    with pytest.raises(lg.DecisionConflict):
+        rp.undo_last_verdict("r1")
+    check(rp, o[2], "good")
+    rep = report(rp)
+    assert rep.failed and not rep.passed and rep.groups["A"].flagged == 1
+
+
+def test_a_good_is_undone_only_while_its_group_has_no_result(tmp_path):
+    rp = _many(tmp_path, 6, groups=("A",), settings=SMALL)
+    _decided(rp, n_accept=6)
+    seq = group_order(rp, "A")
+    for k in seq[:3]:
+        check(rp, k, "good")
+    assert report(rp).groups["A"].state == au.SHORT
+    assert rp.undo_last_verdict("r1") == seq[2], "a mis-click before any result is taken back"
+    check(rp, seq[2], "good")
+    check(rp, seq[3], "good")
+    assert report(rp).groups["A"].state == au.CLEAN
+    with pytest.raises(lg.DecisionConflict, match="already has a result"):
+        rp.undo_last_verdict("r1")
+    assert report(rp).passed and len(pd.read_csv(rp.paths.audit)) == 4
+
+
+def test_a_good_after_a_census_cannot_be_undone(tmp_path):
+    rp = _many(tmp_path, 3, groups=("A",))
+    _decided(rp, n_accept=3)
+    for k in group_order(rp, "A"):
+        check(rp, k, "good")
+    assert report(rp).groups["A"].census
+    with pytest.raises(lg.DecisionConflict, match="already has a result"):
+        rp.undo_last_verdict("r1")
 
 
 def test_verdict_undo_is_refused_for_a_verdict_of_an_earlier_round(tmp_path):
@@ -688,7 +794,7 @@ def test_verdict_undo_is_refused_for_a_verdict_of_an_earlier_round(tmp_path):
                       fields={"stratum": "accepted", lg.ROUND_COLUMN: 1, "reviewer": "r1"})
     with pytest.raises(lg.DecisionConflict, match="earlier spot-check round"):
         lg.undo_last_verdict(rp.paths, "r1")
-    assert len(pd.read_csv(rp.paths.audit)) == 11
+    assert len(pd.read_csv(rp.paths.audit)) == 9
 
 
 # =============================================================== G1, G2: bucket gates
@@ -736,7 +842,7 @@ def test_a_reject_bucket_gate_stays_closed_on_a_miss_in_its_own_bucket(tmp_path)
                extra={"src": ["det", "rand"] * 8})
     _decided(rp, n_reject=16)
     for i, k in enumerate(group_order(rp, "A", "rejected:bucket:rand")):
-        check(rp, k, "missed_sine" if i < 3 else "good", stratum="rejected:bucket:rand")
+        check(rp, k, "missed_sine" if i < 4 else "good", stratum="rejected:bucket:rand")
     st = rp.state()
     assert report(rp, "rejected:bucket:rand").failed
     assert "rejects with bucket rand: closed" in rp.gate_lines(st)[0]
@@ -852,7 +958,7 @@ def test_each_round_has_its_own_checkpoints_and_the_report_quotes_its_figure(rou
             f"{rungs[0]},") in text
     assert (f"this rule calls the group clean with probability at most {fc * 100:.3g}%, within "
             f"the {0.01 / 2 ** round_no * 100:.3g}% round {round_no} may spend") in text
-    assert "so all rounds together stay within 1%." in text
+    assert "so all rounds together stay within 1%, each round judged by its own settings." in text
     assert "0.98%" not in text
 
 
@@ -872,3 +978,481 @@ def test_all_rounds_together_stay_within_one_minus_conf(tmp_path, audit):
     assert sum(each) > alpha / 4, "the rounds spend a real share of the budget"
 
 
+
+
+# =============================================================== each round keeps its own rule
+
+def _set_audit(rp, **audit):
+    """Rewrite the project's config with new audit settings and open it again."""
+    import yaml
+    path = rp.root / "config.yaml"
+    cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
+    cfg["audit"] = {**cfg.get("audit", {}), **audit}
+    path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    return project(rp.root)
+
+
+def _review_scenario(cfg):
+    """The review's scenario: 400 clips, wrong at positions 100, 140 and 180 of the round-1
+    order, checked to the last default checkpoint."""
+    keys = [f"k{i:04d}" for i in range(400)]
+    order = au.audit_order(keys, cfg, 1)
+    wrong = {order[100], order[140], order[180]}
+    verdicts = {k: ("not_song" if k in wrong else "good") for k in order[:193]}
+    return keys, order, verdicts
+
+
+@pytest.mark.parametrize("change", [{"conf": 0.95}, {"tolerance": 0.08}, {"max_slips": 3}])
+def test_a_round_is_judged_by_the_rule_it_started_with(tmp_path, change):
+    cfg = load_config()
+    stored = au.Rule.from_config(cfg, 1)
+    keys, order, verdicts = _review_scenario(cfg)
+    dec = dict.fromkeys(keys, ACCEPT_P)
+    acc = _accepted(cfg)
+    rep = au.stratum_report(cfg, acc, order, verdicts, dec, _cands(keys))
+    assert rep.groups[NO_GROUP].state == au.NOT_CLEAN and rep.rungs == [125, 162, 193]
+    changed = _cfg(tmp_path, **change)
+    loose = au.stratum_report(changed, acc, order, verdicts, dec, _cands(keys))
+    if "max_slips" not in change:
+        assert loose.groups[NO_GROUP].state == au.CLEAN, "the change would pass it"
+    kept = au.stratum_report(changed, acc, order, verdicts, dec, _cands(keys), rule=stored)
+    assert kept.groups[NO_GROUP].state == au.NOT_CLEAN and kept.rungs == [125, 162, 193]
+    assert kept.conf == 0.99 and kept.tolerance == 0.05 and kept.level == pytest.approx(0.995)
+
+
+def test_the_project_stores_round_one_s_rule_and_keeps_it_after_the_config_changes(tmp_path):
+    rp = _many(tmp_path, 12, groups=("A",), settings=GATED)
+    _decided(rp, n_accept=12)
+    assert lg.read_round_rows(rp.paths) == {}, "nothing is stored before the order is fixed"
+    seq = group_order(rp, "A")
+    for i, k in enumerate(seq[:8]):
+        check(rp, k, "not_song" if i in (3, 5, 6) else "good")
+    rows = lg.read_round_rows(rp.paths)
+    assert list(rows) == [("accepted", 1)] and rows[("accepted", 1)]["checkpoints"] == "4|6|8"
+    assert rows[("accepted", 1)]["opened_by"] == lg.FIRST
+    assert report(rp).groups["A"].state == au.NOT_CLEAN
+    rp = _set_audit(rp, tolerance=0.7)
+    st = rp.state()
+    assert au.Rule.from_config(rp.cfg, 1).checkpoints == (3, 4, 5)
+    fresh = au.stratum_report(rp.cfg, stratum(rp, "accepted"), rp.order(stratum(rp, "accepted"),
+                                                                         st),
+                              st.by_stratum["accepted"], st.decisions, rp.cands,
+                              st.slips.get("accepted", set()))
+    assert fresh.groups["A"].state == au.CLEAN, "judged by the new config it would pass"
+    rep = report(rp)
+    assert rep.groups["A"].state == au.NOT_CLEAN and rep.rungs == [4, 6, 8] and rep.failed
+    assert rep.tolerance == 0.5 and rep.conf == 0.6
+    assert ("Round 1 is judged by the settings it started with (conf 0.6, tolerance 0.5), not "
+            "the current ones.") in au.report_lines(rep)
+    assert set(rp.training_table(st)["status"]) <= {"held", "spot_check_failed"}
+    assert group_order(rp, "A") == seq
+    _decide_again(rp, seq)
+    assert rp.start_round(stratum(rp, "accepted"), "r1") == 2
+    rep = report(rp)
+    assert rep.tolerance == 0.7 and rep.rungs == list(au.Rule.from_config(rp.cfg, 2).checkpoints)
+    assert not any("judged by the settings it started with" in n for n in rep.notes)
+    assert lg.read_round_rows(rp.paths)[("accepted", 2)]["opened_by"] == lg.NOT_CLEAN_BEFORE
+
+
+def test_a_seed_change_does_not_move_a_group_ordered_later_in_the_round(tmp_path):
+    """The round's seed is stored with it, so a group whose pile closes after a seed change is
+    ordered with the round's own seed."""
+    rp = _many(tmp_path, 8, groups=("A", "B"), settings=SMALL)
+    keys = rp.cands.keys
+    a = [k for k in keys if rp.cands.group_of(k) == "A"]
+    b = [k for k in keys if rp.cands.group_of(k) == "B"]
+    for k in a:
+        decide(rp, k, ACCEPT_P, marks([("pulse", 4000, 2)]))
+    check(rp, group_order(rp, "A")[0], "good")
+    rp = _set_audit(rp, seed=99)
+    for k in b:
+        decide(rp, k, ACCEPT_P, marks([("pulse", 4000, 2)]))
+    order = shown(rp)
+    assert order[len(a):] == au.audit_order(b, load_config(), 1)
+    assert order[len(a):] != au.audit_order(b, rp.cfg, 1)
+
+
+def test_stored_settings_that_cannot_be_read_are_refused(tmp_path):
+    rp = _many(tmp_path, 4, groups=("A",), settings=SMALL)
+    _decided(rp, n_accept=4)
+    check(rp, group_order(rp, "A")[0], "good")
+    df = pd.read_csv(rp.paths.rounds, dtype=str, keep_default_na=False)
+    df["checkpoints"] = "6|4"
+    df.to_csv(rp.paths.rounds, index=False)
+    with pytest.raises(ValueError, match="stored settings of spot-check round 1 cannot be read"):
+        rp.state()
+
+
+# =============================================================== open groups are never silent
+
+@pytest.mark.parametrize("gated", [False, True])
+def test_a_group_with_undecided_clips_is_listed_and_blocks_a_pass(tmp_path, gated):
+    """The review's C2 scenario: group B has one clip undecided and three decided."""
+    rp = _many(tmp_path, 8, groups=("A", "B"), settings=GATED if gated else SMALL)
+    keys = rp.cands.keys
+    for k in keys[:7]:
+        decide(rp, k, ACCEPT_P, marks([("pulse", 4000, 2)]))
+    for k in group_order(rp, "A"):
+        check(rp, k, "good")
+    st = rp.state()
+    rep = report(rp)
+    assert set(rep.groups) == {"A"} and rep.clean_so_far and rep.open_groups == {"B": 1}
+    assert not rep.passed and rep.gated is gated
+    text = "\n".join(au.report_lines(rep))
+    assert "B: 1 clip(s) still undecided, not audited yet." in text
+    assert "Every group passed" not in text
+    assert ("Every group in the order is clean, but 1 group(s) still have undecided clips and "
+            "are not audited yet, so the stratum has not passed.") in text
+    table = rp.training_table(st).set_index("clip_key")
+    b_done = [k for k in keys[:7] if rp.cands.group_of(k) == "B"]
+    a_keys = [k for k in keys if rp.cands.group_of(k) == "A"]
+    assert set(table.loc[a_keys, "status"]) == {"accepted"}
+    if gated:
+        assert "A training gate holds the decided clips of these groups" in text
+        assert set(table.loc[b_done, "status"]) == {"held"}
+        assert set(table.loc[b_done, "held_because"]) == {
+            "its group still has undecided clips, so no round of Accepted clips has checked it "
+            "yet"}
+    else:
+        assert ("No training gate holds this stratum, so the decided clips of these groups train "
+                "without being audited.") in text
+        assert set(table.loc[b_done, "status"]) == {"accepted"}
+
+
+def test_open_groups_are_listed_even_while_results_are_hidden(tmp_path):
+    rp = _many(tmp_path, 8, groups=("A", "B"), settings=SMALL)
+    for k in rp.cands.keys[:7]:
+        decide(rp, k, ACCEPT_P, marks([("pulse", 4000, 2)]))
+    rep = report(rp)
+    assert rep.short and rep.open_groups == {"B": 1}
+    text = "\n".join(au.report_lines(rep, lambda g: f"group-{g}"))
+    assert "group-B: 1 clip(s) still undecided, not audited yet." in text
+    assert "group-A:" not in text
+
+
+# =============================================================== the census
+
+def _two_groups(n_a, n_b):
+    keys = [f"a{i:03d}" for i in range(n_a)] + [f"b{i:03d}" for i in range(n_b)]
+    t = pd.DataFrame({"clip_key": keys, "g": [k[0] for k in keys]})
+    return keys, Candidates(table=t.set_index("clip_key", drop=False), group_column="g",
+                            cluster_column=None, bucket_column=None, note_column=None,
+                            blind_columns=())
+
+
+def test_the_census_does_not_depend_on_group_size():
+    """180 and 200 clips, each with 3 wrong and every clip checked: the same answer. Before the
+    whole of the larger group is checked, its last checkpoint says not clean."""
+    cfg = load_config()
+    keys, cands = _two_groups(180, 200)
+    order = au.audit_order(keys, cfg)
+    seqs = {g: [k for k in order if k[0] == g] for g in "ab"}
+    wrong = {seqs["a"][i] for i in (100, 140, 170)} | {seqs["b"][i] for i in (100, 140, 180)}
+    dec = dict.fromkeys(keys, ACCEPT_P)
+    acc = _accepted(cfg)
+    part = {k: ("not_song" if k in wrong else "good") for k in seqs["b"][:193]}
+    rep = au.stratum_report(cfg, acc, order, part, dec, cands)
+    assert rep.groups["b"].state == au.NOT_CLEAN and not rep.groups["b"].census
+    every = {k: ("not_song" if k in wrong else "good") for k in keys}
+    rep = au.stratum_report(cfg, acc, order, every, dec, cands)
+    a, b = rep.groups["a"], rep.groups["b"]
+    assert a.census and b.census and a.state == b.state == au.CLEAN
+    assert (a.flagged, a.counted, b.flagged, b.counted) == (3, 180, 3, 200)
+
+
+def test_a_census_says_which_clips_it_covers(tmp_path):
+    """Uncertain closes the pile; deciding it later leaves it outside the order, and the census
+    line says so."""
+    rp = _many(tmp_path, 6, groups=("A",), settings=GATED)
+    ks = rp.cands.keys
+    for k in ks[:5]:
+        decide(rp, k, ACCEPT_P, marks([("pulse", 4000, 2)]))
+    decide(rp, ks[5], vo.Decision("uncertain"))
+    for k in group_order(rp, "A"):
+        check(rp, k, "good")
+    assert "A: all 5 checked, 0 wrong" in "\n".join(au.report_lines(report(rp)))
+    _decide_again(rp, [ks[5]])
+    rep = report(rp)
+    ga = rep.groups["A"]
+    assert ga.census and ga.n_uncovered == 1 and ga.counted == 5
+    text = "\n".join(au.report_lines(rep))
+    assert "A: all 5 in the order checked; 1 decided later are not covered" in text
+    assert "A: all 5 checked" not in text
+    table = rp.training_table(rp.state()).set_index("clip_key")
+    assert table.at[ks[5], "status"] == "held"
+
+
+@pytest.mark.parametrize("round_no, label", [(1, "99.5%"), (2, "99.75%")])
+def test_the_bounds_are_printed_at_the_round_s_level(round_no, label):
+    cfg = load_config()
+    keys = [f"k{i:03d}" for i in range(300)]
+    order = au.audit_order(keys, cfg, round_no)
+    rungs = au.audit_checkpoints(cfg, round_no)
+    verdicts = dict.fromkeys(order[:rungs[0]], "good")
+    rep = au.stratum_report(cfg, _accepted(cfg), order, verdicts, dict.fromkeys(keys, ACCEPT_P),
+                            _cands(keys), round_no=round_no)
+    level = 1 - round_alpha(0.99, round_no)
+    ga = rep.groups[NO_GROUP]
+    assert ga.state == au.CLEAN and ga.upper == clopper_pearson_upper(0, rungs[0], level)
+    assert ga.upper != clopper_pearson_upper(0, rungs[0], 0.99)
+    text = "\n".join(au.report_lines(rep))
+    assert f"{label} upper bound {ga.upper * 100:.1f}%, read at the checkpoint" in text
+    assert f"one-sided {label} upper bound" in text and "exact one-sided" not in text
+
+
+def test_a_good_in_a_group_that_is_not_clean_cannot_be_undone(tmp_path):
+    rp = _many(tmp_path, 10, groups=("A",), settings=SMALL)
+    _decided(rp, n_accept=10)
+    seq = group_order(rp, "A")
+    for i, k in enumerate(seq[:8]):
+        check(rp, k, "not_song" if i < 3 else "good")
+    assert report(rp).groups["A"].state == au.NOT_CLEAN
+    with pytest.raises(lg.DecisionConflict, match="already has a result"):
+        rp.undo_last_verdict("r1")
+
+
+def test_a_covered_clip_decided_again_is_not_carried_into_the_coverage_round(tmp_path):
+    rp = _many(tmp_path, 12, groups=("A",), settings=GATED)
+    _decided(rp, n_accept=8, n_reject=4)
+    acc = stratum(rp, "accepted")
+    for k in group_order(rp, "A")[:4]:
+        check(rp, k, "good")
+    _decide_again(rp, rp.cands.keys[8:])
+    rp.start_round(acc, "r1")
+    early = rp.cands.keys[0]
+    _decide_again(rp, [early])
+    st = rp.state()
+    assert early not in rp.carried(acc, st) and len(rp.carried(acc, st)) == 7
+    assert rp.training_table(st).set_index("clip_key").at[early, "status"] == "held"
+
+
+def test_a_coverage_round_is_offered_while_another_group_is_open(tmp_path):
+    """Group A is clean with a clip decided after its order was fixed; group B still has an
+    undecided clip. Only a new round covers A's late clip, so one is offered."""
+    rp = _many(tmp_path, 8, groups=("A", "B"), settings=SMALL)
+    keys = rp.cands.keys
+    a = [k for k in keys if rp.cands.group_of(k) == "A"]
+    b = [k for k in keys if rp.cands.group_of(k) == "B"]
+    for k in a[:-1] + b[:-1]:
+        decide(rp, k, ACCEPT_P, marks([("pulse", 4000, 2)]))
+    decide(rp, a[-1], vo.Decision("uncertain"))
+    for k in group_order(rp, "A"):
+        check(rp, k, "good")
+    _decide_again(rp, [a[-1]])
+    st = rp.state()
+    rep = report(rp)
+    assert rep.clean_so_far and not rep.passed and rep.open_groups == {"B": 1}
+    assert rp.uncovered(stratum(rp, "accepted"), st) == [a[-1]]
+    assert rp.new_round_allowed(stratum(rp, "accepted"), st)
+
+
+# ================================================== what a round freezes: its order and settings
+
+FAILING = {"audit": {"conf": 0.8, "tolerance": 0.3, "min_audited": 5, "max_slips": 0},
+           "training": {"hold_strata": ["accepted"]}}   # round 1: one checkpoint, at 7
+
+
+def test_a_group_that_closes_after_its_round_failed_gets_its_order_fixed_before_it_is_shown(
+        tmp_path):
+    """Group A fails, then group B closes. B's order is fixed when it is shown, so a B clip
+    decided again after it was shown counts as wrong and B cannot reach clean on a sample the
+    reviewer corrected after looking."""
+    rp = _many(tmp_path, 30, settings=FAILING)
+    acc = stratum(rp, "accepted")
+    a = [k for k in rp.cands.keys if rp.cands.group_of(k) == "A"]
+    b = [k for k in rp.cands.keys if rp.cands.group_of(k) == "B"]
+    for k in a + b[:-1]:
+        decide(rp, k, ACCEPT_P, marks([("pulse", 4000, 0)], n_ch=2))
+    n0 = rp.rule(acc, rp.state()).checkpoints[0]
+    seq_a = group_order(rp, "A")
+    check(rp, seq_a[0], "not_song")
+    for k in seq_a[1:n0]:
+        check(rp, k, "good")
+    assert report(rp).failed
+    decide(rp, b[-1], ACCEPT_P, marks([("pulse", 4000, 0)], n_ch=2))
+    fixed = rp.fix_order(acc, "r1")                 # the app does this before it shows a clip
+    shown = group_order(rp, "B")
+    assert fixed == rp.fixed(acc, rp.state())
+    assert set(b) <= set(fixed), "every clip of the closed group has its place"
+    lg.reopen(rp.paths, shown[0])
+    decide(rp, shown[0], vo.Decision("reject"))
+    assert group_order(rp, "B") == shown, "a clip decided again keeps its place"
+    for k in shown[1:n0]:
+        check(rp, k, "good")
+    rep = report(rp)
+    assert rep.groups["B"].state == au.NOT_CLEAN and rep.n_redecided == 1
+
+
+def _failed_two_groups(tmp_path, settings=FAILING):
+    """Groups A and B, every clip accepted; A not clean at its checkpoint, B clean."""
+    rp = _many(tmp_path, 24, settings=settings)
+    for k in rp.cands.keys:
+        decide(rp, k, ACCEPT_P, marks([("pulse", 4000, 0)], n_ch=2))
+    n0 = rp.rule(stratum(rp, "accepted"), rp.state()).checkpoints[0]
+    seq_a, seq_b = group_order(rp, "A"), group_order(rp, "B")
+    for k in seq_a[:n0] + seq_b[:n0]:
+        check(rp, k, "not_song" if k == seq_a[n0 - 1] else "good")
+    rep = report(rp)
+    assert rep.failed and rep.groups["A"].state == au.NOT_CLEAN
+    return rp
+
+
+def _rewrite(rp, changes):
+    """Rewrite the project's config with `changes` merged in per section, and open it again."""
+    import yaml
+    path = rp.root / "config.yaml"
+    cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
+    for sec, values in changes.items():
+        cfg[sec] = {**cfg.get(sec, {}), **values}
+    path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    return project(rp.root)
+
+
+def _defaults():
+    import yaml
+
+    from drosomark.config import default_config_text
+    return yaml.safe_load(default_config_text())
+
+
+# A changed value for each stored setting, with any setting it needs to stay valid.
+CHANGED = {
+    "audit.conf": {"audit": {"conf": 0.5}},
+    "audit.tolerance": {"audit": {"tolerance": 0.6}},
+    "audit.min_audited": {"audit": {"min_audited": 1}},
+    "audit.max_slips": {"audit": {"max_slips": 3}},
+    "audit.n_boot": {"audit": {"n_boot": 200}},
+    "audit.seed": {"audit": {"seed": 7}},
+    "audit.review_seed": {"audit": {"review_seed": 7}},
+    "audit.group_column": {"audit": {"group_column": None}},
+    "audit.cluster_column": {"audit": {"cluster_column": None}},
+    "audit.bucket_column": {"audit": {"bucket_column": "rig_day", "blind_columns": ["genotype"]}},
+    "audit.blind_columns": {"audit": {"blind_columns": []}},
+    "training.hold_strata": {"training": {"hold_strata": []}},
+    "training.hold_rejects": {"training": {"hold_rejects": True}},
+    "training.hold_reject_buckets": {"training": {"hold_rejects": True,
+                                                  "hold_reject_buckets": ["c0"]},
+                                     "audit": {"bucket_column": "rig_day",
+                                               "blind_columns": ["genotype"]}},
+}
+STORED = [f"{sec}.{k}" for sec in au.STORED_SECTIONS for k in _defaults()[sec]]
+
+
+def test_every_stored_setting_has_a_changed_value_to_test():
+    assert sorted(CHANGED) == sorted(STORED), "add a changed value for each new setting"
+
+
+@pytest.mark.parametrize("name", STORED)
+def test_a_setting_changed_after_a_failure_leaves_the_round_failed_and_judged_alike(tmp_path,
+                                                                                    name):
+    """Each stored setting, changed after the round failed, leaves the round's report as it was:
+    failed, the same groups, counts, checkpoints and clustering. A changed grouping says so."""
+    rp = _failed_two_groups(tmp_path)
+    before = report(rp)
+    sec, key = name.split(".")
+    current = rp.cfg[sec][key]
+    rp2 = _rewrite(rp, CHANGED[name])
+    assert rp2.cfg[sec][key] != current, "the change changes the setting"
+    rep = report(rp2)
+    assert rep.failed and not rep.passed
+    assert {g: (a.state, a.counted, a.flagged) for g, a in rep.groups.items()} == \
+        {g: (a.state, a.counted, a.flagged) for g, a in before.groups.items()}
+    assert (rep.rungs, rep.tolerance, rep.conf, rep.clustered, rep.n_pool) == \
+        (before.rungs, before.tolerance, before.conf, before.clustered, before.n_pool)
+    if name in au.GROUPING_SETTINGS:
+        assert any("keeps the grouping it started with" in n and name in n for n in rep.notes)
+    if sec == "training":
+        assert any("training gates differ" in n and name in n for n in rep.notes)
+
+
+def test_the_round_stores_its_whole_audit_and_training_settings(tmp_path):
+    rp = _failed_two_groups(tmp_path)
+    row = lg.read_round_rows(rp.paths)[("accepted", 1)]
+    stored = au.load_settings(row[lg.SETTINGS_COLUMN], "round 1")
+    assert stored == au.round_settings(rp.cfg)
+    assert set(stored["audit"]) == set(_defaults()["audit"])
+    assert set(stored["training"]) == set(_defaults()["training"])
+
+
+def test_a_stored_settings_cell_that_cannot_be_read_is_refused(tmp_path):
+    rp = _failed_two_groups(tmp_path)
+    df = pd.read_csv(rp.paths.rounds, dtype=str, keep_default_na=False)
+    df[lg.SETTINGS_COLUMN] = '{"audit": {}}'
+    df.to_csv(rp.paths.rounds, index=False)
+    with pytest.raises(ValueError, match="stored settings of spot-check round 1"):
+        rp.state()
+
+
+def test_a_round_stored_without_settings_is_grouped_by_the_config_until_its_order_is_fixed(
+        tmp_path):
+    """A round row written before settings were stored is grouped by the current config. The next
+    order fix stores the current settings with the round's own rule, and from then on a config
+    change does not regroup it."""
+    rp = _failed_two_groups(tmp_path)
+    acc = stratum(rp, "accepted")
+    df = pd.read_csv(rp.paths.rounds, dtype=str, keep_default_na=False)
+    rule_row = dict(df.iloc[0])
+    df = df.drop(columns=[lg.SETTINGS_COLUMN])
+    df.to_csv(rp.paths.rounds, index=False)
+    rp = _rewrite(rp, {"audit": {"group_column": None, "conf": 0.5}})
+    assert set(report(rp).groups) == {"all"}, "no stored settings: the config's grouping"
+    rp.fix_order(acc, "r1")
+    rows = lg.read_round_rows(rp.paths)
+    assert rows[("accepted", 1)]["checkpoints"] == rule_row["checkpoints"]
+    stored = au.load_settings(rows[("accepted", 1)][lg.SETTINGS_COLUMN], "round 1")
+    assert stored["audit"]["group_column"] is None
+    assert stored["audit"]["conf"] == float(rule_row["conf"]) != 0.5, "the round's own rule"
+    rp = _rewrite(rp, {"audit": {"group_column": "genotype"}})
+    rep = report(rp)
+    assert set(rep.groups) == {"all"}
+    assert any("keeps the grouping it started with" in n for n in rep.notes)
+
+
+def test_regroup_takes_the_stored_columns_keeps_blind_columns_blind_and_refuses_a_missing_one():
+    from drosomark.protocol.review.candidates import regroup
+    t = pd.DataFrame({"clip_key": ["a", "b"], "g": ["x", "y"], "d": ["1", "2"], "e": ["", "3"]})
+    cands = Candidates(table=t.set_index("clip_key", drop=False), group_column="g",
+                       cluster_column="d", bucket_column=None, note_column=None,
+                       blind_columns=("g",))
+    v = regroup(cands, {"group_column": "d", "cluster_column": None, "bucket_column": "g",
+                        "blind_columns": ["d"]}, "round 1")
+    assert (v.group_column, v.cluster_column, v.bucket_column) == ("d", None, "g")
+    assert v.blind_columns == ("d", "g") and v.group_of("b") == "2" and v.bucket_of("a") == "x"
+    with pytest.raises(ValueError, match="does not have"):
+        regroup(cands, {"group_column": "gone"}, "round 1")
+    with pytest.raises(ValueError, match="row 2 has a blank 'e'"):
+        regroup(cands, {"cluster_column": "e"}, "round 1")
+
+
+def test_a_new_round_stores_its_settings_when_it_starts(tmp_path):
+    rp = _failed_two_groups(tmp_path)
+    _decide_again(rp, list(rp.fixed(stratum(rp, "accepted"), rp.state())))
+    assert rp.start_round(stratum(rp, "accepted"), "r1") == 2
+    row = lg.read_round_rows(rp.paths)[("accepted", 2)]
+    assert au.load_settings(row[lg.SETTINGS_COLUMN], "round 2") == au.round_settings(rp.cfg)
+
+
+def test_a_closed_group_is_not_in_the_order_before_fix_order_and_blocks_a_pass(tmp_path):
+    """`order` hands out only fixed places, so no caller can see which clips of a closed group
+    come first before they are fixed. Until then the group counts as not checked yet."""
+    rp = _many(tmp_path, 8, groups=("A", "B"), settings=GATED)
+    acc = stratum(rp, "accepted")
+    a = [k for k in rp.cands.keys if rp.cands.group_of(k) == "A"]
+    b = [k for k in rp.cands.keys if rp.cands.group_of(k) == "B"]
+    for k in a + b[:-1]:
+        decide(rp, k, ACCEPT_P, marks([("pulse", 4000, 2)]))
+    for k in group_order(rp, "A"):
+        check(rp, k, "good")
+    decide(rp, b[-1], ACCEPT_P, marks([("pulse", 4000, 2)]))
+    st = rp.state()
+    assert not set(b) & set(rp.order(acc, st)), "a closed group's places are not readable yet"
+    assert rp.needs_fix(acc, st)
+    rep = report(rp)
+    assert rep.groups["A"].state == au.CLEAN and rep.groups["B"].state == au.SHORT
+    assert not rep.passed and not rep.clean_so_far
+    assert rep.in_run.isdisjoint(b) and not set(rep.counted) & set(b)
+    table = rp.training_table(st).set_index("clip_key")
+    assert set(table.loc[b, "status"]) == {"held"}
+    rp.fix_order(acc, "r1")
+    st = rp.state()
+    assert set(b) <= set(rp.order(acc, st)) and not rp.needs_fix(acc, st)

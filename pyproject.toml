@@ -8,12 +8,27 @@ version = "0.0.1"
 description = "Hand-marking and proposal-review tools for multichannel Drosophila song recordings, with a measured error rate and a versioned marking protocol."
 readme = "README.md"
 requires-python = ">=3.11"
+keywords = ["annotation", "bioacoustics", "drosophila", "courtship song", "audio segmentation",
+            "labelling", "quality control"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Operating System :: OS Independent",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Topic :: Multimedia :: Sound/Audio :: Analysis",
+]
 dependencies = [
     "numpy>=1.26",
     "scipy>=1.11",
     "pandas>=2.1",
     "pyyaml>=6.0",
 ]
+
+[project.urls]
+Repository = "https://github.com/deutschlab/drosomark"
 
 [project.scripts]
 drosomark = "drosomark.cli:main"
@@ -25,6 +40,11 @@ dev = ["pytest>=8.0", "ruff>=0.5"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/drosomark"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/", "docs/", "examples/", "scripts/", "tests/", "README.md", "pyproject.toml"]
+exclude = ["examples/*/annotations/", "examples/*/review/", "examples/*/returns/",
+           "**/__pycache__/"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

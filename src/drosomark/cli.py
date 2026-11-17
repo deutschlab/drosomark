@@ -379,12 +379,12 @@ def audit_report_lines(cfg: Config, project: Path, show_groups: bool = False) ->
     if rs.stale_decisions or rs.stale_verdicts:
         out.append(f"ignored as stale: {rs.stale_decisions} decision(s) and {rs.stale_verdicts} "
                    "verdict(s) made on files that have since changed")
-    name = rp.group_name(reveal=show_groups)
     for stratum in rp.strata():
         rep = rp.report(stratum, rs)
         if not rep.n_pool:
             continue
         out.append("")
+        name = rp.group_name(reveal=show_groups, cands=rp.view(stratum, rs))
         out += report_lines(rep, name, reveal_open=show_groups)
     table = rp.training_table(rs)
     counts = table["status"].value_counts()

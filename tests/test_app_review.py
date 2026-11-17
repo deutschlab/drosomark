@@ -565,7 +565,7 @@ def _accept_both(at, wait=0.0):
 def test_the_spot_check_asks_a_first_look_before_the_marks_and_logs_it(tmp_path):
     """Judged with the marks drawn, a check only confirms them. The first look comes before the
     marks, is logged with the verdict, a verdict pressed with the reveal is refused, and a
-    mis-clicked verdict can be undone."""
+    Good that completes its group's census cannot be undone."""
     root = make_project(tmp_path, settings={"review": {"min_decision_gap_s": 1.0}})
     at = _accept_both(ok(app(root).run()), wait=1.0)
     time.sleep(1.0)
@@ -589,9 +589,9 @@ def test_the_spot_check_asks_a_first_look_before_the_marks_and_logs_it(tmp_path)
     time.sleep(1.0)
     at.button(key="vundo").click().run()
     ok(at)
-    assert verdicts(root).empty
+    assert len(verdicts(root)) == 1
+    assert any("Not undone" in t.value and "already has a result" in t.value for t in at.toast)
     assert not [b for b in at.button if str(b.key) == "reveal"], "first look asked twice"
-    assert [b for b in at.button if str(b.key) == f"v_good_{s}"]
 
 
 def test_a_verdict_on_a_clip_decided_again_elsewhere_is_refused(tmp_path):
@@ -1082,16 +1082,25 @@ def test_undo_never_removes_another_reviewers_decision(tmp_path):
     assert any("Not undone" in t.value and "decided again since" in t.value for t in a.toast)
 
 
-def test_the_spot_check_undo_names_the_verdict_and_takes_back_only_yours(tmp_path):
-    root = make_project(tmp_path)
-    at = _accept_both(ok(app(root).run()))
+def _two_accepted_in_one_group(tmp_path):
+    """Both clips accepted, in one group, so one verdict leaves the group without a result."""
+    props = {k: [("pulse", t, t, 2) for t in TIMES] for k in (KEY_PULSE, KEY_EMPTY)}
+    root = make_project(tmp_path, candidates={"genotype": ["G", "G"]}, proposals=props)
+    at = ok(app(root).run())
+    for key in (KEY_PULSE, KEY_EMPTY):
+        go_to(at, key)
+        accept(at, key)
     at.sidebar.radio(key="mode_select").set_value("spot").run()
     at.sidebar.radio(key="stratum").set_value("absent:sine").run()
-    ok(at)
+    return root, ok(at)
+
+
+def test_the_spot_check_undo_names_the_verdict_and_takes_back_only_yours(tmp_path):
+    root, at = _two_accepted_in_one_group(tmp_path)
     undo = at.button(key="vundo")
     assert undo.label == "↶ Undo last verdict" and undo.proto.shortcut.lower() == "z"
     assert undo.disabled
-    at.button(key=f"v_good_{sk(KEY_PULSE, AUDIT_SEED)}").click().run()
+    [b for b in at.button if str(b.key).startswith("v_good_")][0].click().run()
     from drosomark.protocol.review import ledger as lg
     lg.record_verdict(lg.ReviewPaths(root), KEY_PULSE, "good", stamps={},
                       fields={"reviewer": "r2"})
@@ -1100,6 +1109,18 @@ def test_the_spot_check_undo_names_the_verdict_and_takes_back_only_yours(tmp_pat
     ok(at)
     assert verdicts(root)["reviewer"].tolist() == ["r2"]
     assert any("Removed your verdict" in t.value for t in at.toast)
+
+
+def test_the_spot_check_refuses_to_undo_a_verdict_that_counts_as_wrong(tmp_path):
+    root, at = _two_accepted_in_one_group(tmp_path)
+    [b for b in at.button if str(b.key).startswith("v_not_song_")][0].click().run()
+    ok(at)
+    assert any("A verdict that counts as wrong stays on record." in t.value for t in at.toast)
+    at.button(key="vundo").click().run()
+    ok(at)
+    assert len(verdicts(root)) == 1
+    assert any("Not undone" in t.value and "only a Good can be undone" in t.value
+               for t in at.toast)
 
 
 # =============================================================== spot-check wording
@@ -1284,7 +1305,9 @@ def test_a_new_round_is_offered_only_once_the_failed_rounds_clips_are_decided_ag
     assert any("Round 2 of Accepted with no sine started" in t.value for t in at.toast)
     assert "round 2" in "\n".join(m.value for m in at.markdown)
     rounds = pd.read_csv(root / "review" / "spot_rounds.csv", dtype=str)
-    assert rounds[["stratum", "round"]].values.tolist() == [["absent:sine", "2"]]
+    assert rounds[["stratum", "round"]].values.tolist()[-1] == ["absent:sine", "2"]
+    assert ["absent:sine", "1"] in rounds[["stratum", "round"]].values.tolist()
+    assert rounds["opened_by"].tolist()[-1] == "not clean"
 
 
 def test_change_decision_on_another_reviewers_clip_asks_first(tmp_path):

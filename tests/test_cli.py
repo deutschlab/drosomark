@@ -1,5 +1,6 @@
 """The command line: each command's happy path, and each refusal with its status and message."""
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -142,7 +143,8 @@ def test_init_writes_a_project_that_loads(capsys, tmp_path):
 def test_init_fills_the_roster_and_keeps_the_comments(capsys, tmp_path):
     assert run(capsys, "init", tmp_path / "p", "--annotators", "a1, a2")[0] == 0
     text = (tmp_path / "p" / "config.yaml").read_text(encoding="utf-8")
-    assert "  annotators: [a1, a2]\n" in text and "# Who marks what." in text
+    assert re.search(r"^  annotators: \[a1, a2\] +# every id", text, re.M)
+    assert "# Who marks what." in text
     assert load_config(tmp_path / "p" / "config.yaml")["assignment"]["annotators"] == ["a1", "a2"]
 
 

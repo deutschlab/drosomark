@@ -19,8 +19,9 @@ Two modes:
   absent), Reject (no song; the clip trains as a negative example) or Uncertain (left out).
 - Spot-check: decided clips again, in rounds, each with a fixed seeded random order. A group's
   clips are shown once every clip of it is decided, and each group is judged at fixed
-  checkpoints (see `drosomark.protocol.review.audit`). A verdict other than Good keeps the clip
-  out of training until its marks change, or a later round finds it good.
+  checkpoints (see `drosomark.protocol.review.audit`). A verdict that finds the clip wrong keeps
+  it out of training until its marks change, or a later round finds it good. Skip and, on a
+  rejected clip, Not song leave the clip training as it was decided.
 
 The screen shows each clip by a short seeded key, never its name, and never a column listed in
 `audit.blind_columns`.
@@ -101,6 +102,7 @@ from drosomark.protocol.review import editing as ed
 from drosomark.protocol.review.audit import (
     Stratum,
     missed_seconds,
+    open_group_lines,
     report_lines,
 )
 from drosomark.protocol.review.candidates import (
@@ -121,13 +123,13 @@ from drosomark.protocol.review.ledger import (
     record_decision,
     reopen,
     undo_last_decision,
-    undo_last_verdict,
 )
 from drosomark.protocol.review.pointer import floor_trace, pointer_settings, unmarked_stretches
 from drosomark.protocol.review.project import ReviewProject, ReviewState
 from drosomark.protocol.review.training import STATUS_WORDS
 from drosomark.protocol.review.vocabulary import (
     ACCEPT,
+    GOOD,
     REJECT,
     SKIP,
     UNCERTAIN,
@@ -1894,17 +1896,21 @@ def _restore_from_url(setup: Setup) -> None:
 
 # --------------------------------------------------------------------------------- spot-check
 
-SPOT_WHY = ("Accepting a detector's marks takes one click, so some accepted clips are wrong. "
-            "This pass re-checks decided clips in a fixed random order and, for each group, puts "
-            "an exact upper bound on the share of its decided clips that would teach something "
-            "wrong, read at fixed checkpoints. A group's order is fixed once all its clips are "
-            "decided, and the bound covers the clips in the round's order, not clips that enter "
-            "the stratum later; a new round covers those. A group whose clips are all decided "
-            "and all judged, none skipped, is a census instead: its exact share, with no bound. "
-            "Only clips checked in order count, from the start of the order, and a skip counts "
-            "as wrong. A verdict other than Good keeps the clip out of training until its marks "
-            "change, or a later round finds them good. You re-check your own decisions, so the "
-            "bound covers slips, not a habit of misreading.")
+SPOT_WHY = ("Accepting a detector's marks takes one click, so some accepted clips are wrong. This"
+            " pass re-checks decided clips in a fixed random order and judges, for each group, "
+            "the share of its clips in this stratum that would teach something wrong, at fixed "
+            "checkpoints. A group's order is fixed once all its clips are decided, before any of "
+            "them is shown, even when the round has already failed for another group. The result "
+            "covers the clips in the round's order, not clips that enter the stratum later; a new"
+            " round covers those. A group whose order is checked in full, every clip judged and "
+            "none skipped, is a census: the exact share for those clips, with no bound, and it "
+            "settles the round for the group. Each round is judged by the whole audit settings it"
+            " started with, its grouping included. Only clips checked in order count, from the "
+            "start of the order, and a skip counts as wrong. A verdict that finds the clip wrong "
+            "keeps it out of training until its marks change, or a later round finds them good; "
+            "Skip, and Not song on a rejected clip, leave it training as decided. Only a Good can"
+            " be undone, and only before its group has a result. You re-check your own decisions,"
+            " so the result covers slips, not a habit of misreading.")
 
 
 def _checked_in(setup: Setup, rs: ReviewState, stratum: Stratum) -> set[str]:
@@ -1946,8 +1952,9 @@ def _record_verdict(setup: Setup, key: str, verdict: str, decision: Decision,
     st.session_state["spot_i"] = nxt if nxt is not None else i
     label = "Correct" if verdict == "good" and decision.kind == REJECT else \
         verdict_vocabulary(setup.schema).get(verdict, verdict)
-    flash("success", f"Clip {screen_key(key, setup.audit_seed)}: {label} saved. "
-                     f"{KEYS['undo'][0]} undoes it.")
+    undo = (f"{KEYS['undo'][0]} undoes it until its group has a result." if verdict == GOOD
+            else "A verdict that counts as wrong stays on record.")
+    flash("success", f"Clip {screen_key(key, setup.audit_seed)}: {label} saved. {undo}")
 
 
 def _undo_verdict(setup: Setup, seen_id: str) -> None:
@@ -1957,7 +1964,7 @@ def _undo_verdict(setup: Setup, seen_id: str) -> None:
         return
     st.session_state["_last_vundo_at"] = datetime.now(UTC)
     try:
-        key = undo_last_verdict(setup.paths, setup.reviewer, seen_id)
+        key = setup.project.undo_last_verdict(setup.reviewer, seen_id)
     except DecisionConflict as exc:
         flash("warning", f"Not undone: {safe(setup, exc)}")
         return
@@ -2005,8 +2012,9 @@ def _round_controls(setup: Setup, rs: ReviewState, stratum: Stratum, failed: boo
             st.button("Start a new spot-check round", key="new_round", type="primary",
                       on_click=_start_round, args=(setup, stratum))
             st.caption(f"Offered because round {r} is clean but does not cover the clips decided "
-                       f"after its order was fixed. Round {r + 1} checks every decided clip in a "
-                       "new order, with its own share of the error.")
+                       f"after its order was fixed. Round {r + 1} checks every decided clip of the "
+                       "groups whose pile is closed, in a new order, with its own share of the "
+                       f"error. The clips round {r} covered keep training while it runs.")
         return
     r = rs.round_of(stratum.key)
     waiting = setup.project.waiting_for_new_round(stratum, rs)
@@ -2028,7 +2036,8 @@ def _round_controls(setup: Setup, rs: ReviewState, stratum: Stratum, failed: boo
 
 def _report(setup: Setup, rs: ReviewState, stratum: Stratum, order: list[str]) -> None:
     rep = setup.project.report(stratum, rs)
-    lines = report_lines(rep, setup.project.group_name(), explain=False)
+    lines = report_lines(rep, setup.project.group_name(cands=setup.project.view(stratum, rs)),
+                         explain=False)
     body, verdict = (lines[1:-1], lines[-1]) if rep.closed else (lines[1:], None)
     with st.container(border=True):
         st.markdown(f"**Result so far · {stratum.label} · round {rep.round_no}**")
@@ -2061,6 +2070,13 @@ def _spot(setup: Setup, rs: ReviewState) -> None:
         st.session_state["stratum"] = strata[0].key
     skey = sb.radio("stratum", list(by_key), key="stratum", format_func=lambda k: by_key[k].label)
     stratum = by_key[skey]
+    try:
+        if setup.project.needs_fix(stratum, rs):
+            setup.project.fix_order(stratum, setup.reviewer)
+            rs = setup.project.state()
+    except (OSError, ValueError) as exc:
+        st.error(f"The spot-check order cannot be saved, so no clip is shown: {safe(setup, exc)}")
+        return
     order = setup.project.order(stratum, rs)
     checked = _checked_in(setup, rs, stratum) & set(order)
     round_no = rs.round_of(stratum.key)
@@ -2076,6 +2092,9 @@ def _spot(setup: Setup, rs: ReviewState) -> None:
         else:
             st.write("Nothing decided falls in this stratum yet, so there is nothing to check "
                      "here. Decide clips in the review pile first.")
+        names = setup.project.group_name(cands=setup.project.view(stratum, rs))
+        for line in open_group_lines(setup.project.report(stratum, rs), names):
+            st.write(line)
         _help(setup, None)
         _write_url(SPOT, 1, None, setup)
         return
@@ -2098,12 +2117,6 @@ def _spot(setup: Setup, rs: ReviewState) -> None:
     _report(setup, rs, stratum, order)
     key = order[i - 1]
     sk = screen_key(key, setup.audit_seed)
-    try:
-        if set(order) - set(setup.project.fixed(stratum, rs)):
-            setup.project.fix_order(stratum)
-    except (OSError, ValueError) as exc:
-        st.error(f"The spot-check order cannot be saved, so no clip is shown: {safe(setup, exc)}")
-        return
     st.subheader(f"{MODE_LABELS[SPOT]} · clip {i} of {n} · key {sk}")
     st.caption(f"checked {len(checked)} of {n} in this stratum · {stratum.label}")
     _messages()
@@ -2117,7 +2130,8 @@ def _spot(setup: Setup, rs: ReviewState) -> None:
                 f"counts as wrong for round {round_no}, so there is nothing to judge here.")
         _write_url(SPOT, i, None, setup)
         return
-    if decision is None or not stratum.holds(decision, setup.project.cands.bucket_of(key),
+    if decision is None or not stratum.holds(decision,
+                                             setup.project.view(stratum, rs).bucket_of(key),
                                              setup.schema):
         now = decision.label() if decision is not None else "not decided"
         st.info(f"A verdict found clip {sk} wrong here on an earlier decision, so that slip "
@@ -2205,7 +2219,8 @@ def _verdict_row(setup: Setup, key: str, decision: Decision, stratum: Stratum, l
         shown = "Correct" if v == "good" and decision.kind == REJECT else labels.get(v, v)
         _ui.status_line(f"Checked: {shown} ({verdict_help(v, setup.schema)}), "
                         f"{when(str(row['audited_utc']))}. {KEYS['undo'][0]} removes your last "
-                        "verdict only.", _ui.VIEW_COLOUR)
+                        "verdict only, and only a Good before its group has a result.",
+                        _ui.VIEW_COLOUR)
         return
     if decision.kind == REJECT:
         _ui.status_line("Rejected: no marks. Look and listen for any song the reject would teach "
@@ -2228,8 +2243,9 @@ def _verdict_row(setup: Setup, key: str, decision: Decision, stratum: Stratum, l
                            args=(setup, key, v, decision, stratum, look, order,
                                  str(rs.rows[key]["decision_id"]), round_no), **kw)
     review_key = setup.key(key)
-    st.caption("A verdict other than Good keeps this clip out of training. It does not change the "
-               f"decision; to change the marks, open key {review_key} in the review pile (the "
+    st.caption("A verdict that finds this clip wrong keeps it out of training; Skip, and Not song "
+               "on a rejected clip, do not. Only a Good can be undone. A verdict does not change "
+               f"the decision; to change the marks, open key {review_key} in the review pile (the "
                "sidebar's 'go to key'). Once its place in the order is fixed, deciding it again "
                "counts it as wrong in this round, so give the verdict first.")
 

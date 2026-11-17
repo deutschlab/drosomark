@@ -36,8 +36,8 @@ marking:
 # The survey of every channel over the whole clip: min and max per column, in units of each
 # channel's robust noise, clipped at +-clip_sigma.
 survey:
-  columns: 1200
-  clip_sigma: 10.0
+  columns: 1200       # min/max columns across the whole clip
+  clip_sigma: 10.0     # the survey is clipped at this many noise units
   band_passed: true    # survey the point band-pass rather than the raw trace
 
 # Display settings are in seconds and Hz, so they mean the same at any sample rate; each clip's
@@ -49,31 +49,31 @@ display:
   pad_s: 0.2                      # padding at each clip end while filtering
   axis_ticks_hz: null             # null: multiples of mains_fundamental_hz up to each panel's top
   spectrogram:
-    point:    {window_s: 0.0256, overlap_frac: 0.875, fmin_hz: 50.0, fmax_hz: 600.0}
-    interval: {window_s: 0.08,   overlap_frac: 0.875, fmin_hz: 30.0, fmax_hz: 270.0}
+    point:    {window_s: 0.0256, overlap_frac: 0.875, fmin_hz: 50.0, fmax_hz: 600.0}   # point classes
+    interval: {window_s: 0.08,   overlap_frac: 0.875, fmin_hz: 30.0, fmax_hz: 270.0}   # interval classes
     colour_span_db: 35.0          # dB from the bottom to the top of the colour scale
     floor_below_median_db: 10.0   # the bottom sits this far below the clip's median for that panel
   max_chart_cells: 8000           # a spectrogram with more cells in view is drawn as an image
-  chart_width_px: 850
-  view_height_px: 170
-  spectrogram_height_px: 75
-  survey_height_px: 220
-  context_strip_height_px: 80
+  chart_width_px: 850             # width of the charts
+  view_height_px: 170             # the marking app: height of the view
+  spectrogram_height_px: 75       # the marking app: each spectrogram panel
+  survey_height_px: 220           # the marking app: the whole-clip survey
+  context_strip_height_px: 80     # the marking app: the strip above the view
 
 # The written marking rules. Every sign-off records the version line and the file's sha256.
 convention:
   path: null                                   # null: sign-offs carry no convention stamp
-  version_pattern: "CONVENTION VERSION:\\s*`([^`]+)`"
+  version_pattern: "CONVENTION VERSION:\\s*`([^`]+)`"   # its one group is the version
 
 # Who marks what. `annotators` lists every id allowed to sign off, so a misspelt id is refused.
 # `person_of` maps an id that is one pass of a person (say `a1_pass2`) to that person.
 # `rule`: `all` gives everyone the whole queue; `prefix:N` gives the coverage annotator the whole
 # queue and everyone else its first N rows.
 assignment:
-  annotators: []
-  person_of: {}
-  rule: all
-  coverage_annotator: null
+  annotators: []            # every id allowed to sign off or review
+  person_of: {}             # pass id -> person, e.g. {a1_pass2: a1}
+  rule: all                 # all, or prefix:N
+  coverage_annotator: null  # with prefix:N, the id that gets the whole queue
 
 # Proposal review and its spot-check.
 # The wide panel uses display.spectrogram.colour_span_db; the narrow interval panel has its own span.
@@ -89,14 +89,14 @@ review:
                                    # moves to the tallest point-band envelope peak this close
   exclusive_classes: true          # refuse a point inside another class's interval, and intervals
                                    # of two classes that overlap
-  prominence_window_s: 0.004       # a proposed point's prominence: its envelope peak this close,
-  prominence_floor_percentile: 10.0   # over this percentile of the clip's envelope
+  prominence_window_s: 0.004       # a proposed point's prominence is its envelope peak this close
+  prominence_floor_percentile: 10.0   # ... over this percentile of the clip's envelope
   break_reminder_min: 45           # suggest a break after this many minutes; 0: never
   note_column: null                # a candidates.csv column shown under the clip header
   # A pointer to interval-band energy that no mark covers. It shades where to look and writes
   # nothing. The band is review.envelope.interval_band_hz, compared with the point band.
   unmarked_pointer:
-    enabled: false
+    enabled: false                 # shade unmarked interval-band energy
     smooth_s: 0.05                 # moving average on the interval-band envelope
     floor_percentile: 10.0         # the clip's own floor; a steady tone sets it, so only change
                                    # over time is shaded
@@ -112,8 +112,8 @@ review:
   crest_point_min: 6.0             # a crest above this reads as transients
   crest_interval_max: 3.0          # a crest below this reads as a sustained tone
   envelope:                        # the band-energy envelopes drawn under the waveform
-    point_band_hz: [200.0, 400.0]
-    interval_band_hz: [120.0, 190.0]
+    point_band_hz: [200.0, 400.0]      # the point-class envelope
+    interval_band_hz: [120.0, 190.0]   # the interval-class envelope
     butter_n: 4                    # Butterworth order of both band-passes (run forward and back)
     smooth_s: 0.005                # moving-average width of the envelope
 
@@ -130,7 +130,7 @@ audit:
   seed: 0             # orders the spot-check's first round; later rounds derive theirs from it
   review_seed: 42     # orders the review pile and the blinded on-screen keys
   group_column: null  # the column audited separately (e.g. genotype); null: one group
-  cluster_column: null   # the column resampled as a block in the bootstrap; null: each clip
+  cluster_column: null   # the column resampled as a block in the bootstrap; null: no bootstrap
   bucket_column: null    # a column whose values each get a spot-check stratum; null: none
   blind_columns: []   # columns never shown to the reviewer; the bucket column cannot be one
 
@@ -138,5 +138,5 @@ audit:
 training:
   hold_strata: []           # strata whose clips are held, e.g. [absent:sine]; also accepted, rejected
   hold_rejects: false       # hold rejected clips until the rejected stratum is clean
-  hold_reject_buckets: []   # with hold_rejects, hold only rejects with these bucket values; []: all
-  # Each listed bucket's rejects wait on their own stratum, the rejects of that bucket.
+  hold_reject_buckets: []   # with hold_rejects, hold only rejects with these bucket values; []: all.
+                            # Each listed bucket's rejects wait on their own stratum.

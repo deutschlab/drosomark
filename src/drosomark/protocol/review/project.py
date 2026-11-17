@@ -4,7 +4,7 @@ what trains. The review app and the command line read a project through this, so
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import pandas as pd
@@ -17,11 +17,16 @@ from drosomark.protocol.review.candidates import (
     Candidates,
     blind_names,
     read_candidates,
+    regroup,
     stratum_bucket_values,
 )
 from drosomark.protocol.review.ledger import (
+    COVERAGE,
+    FIRST,
     FIRST_ROUND,
+    NOT_CLEAN_BEFORE,
     ROUND_COLUMN,
+    SETTINGS_COLUMN,
     DecisionConflict,
     ReviewPaths,
     append_order,
@@ -31,11 +36,13 @@ from drosomark.protocol.review.ledger import (
     live_rows,
     read_decisions,
     read_orders,
+    read_round_rows,
     read_rounds,
     read_verdicts,
     record_verdict,
     spot_lock,
     stamp_matches,
+    undo_last_verdict,
     verdict_stamps,
 )
 from drosomark.protocol.review.vocabulary import (
@@ -65,8 +72,12 @@ class ReviewState:
     of each (stratum, round) with the decision id each clip entered it with, and `history`, per
     stratum, how many clips each earlier round found wrong. `found_wrong` holds, per clip, the
     (stratum, round, marks stamp) of each verdict on its current file that found it wrong, and
-    `found_good` the (stratum, round) of each live verdict that finds its live decision right.
-    `stale_*` count clips whose rows are all stale.
+    `found_good` the (stratum, round) of each live verdict that finds its live decision right and
+    counts in its group's run (for a clip found wrong in that stratum; see `ReviewProject.state`).
+    `rules` holds each round's stored rule, `settings` its stored settings, `views` the
+    candidates as those settings group them, and `opened_by` why it was opened; `seen` the clips
+    with a verdict row on their current file per (stratum, round). `stale_*` count clips whose
+    rows are all stale.
     """
 
     decisions: dict[str, Decision]
@@ -84,6 +95,11 @@ class ReviewState:
     history: dict[str, dict[int, int]] = field(default_factory=dict)
     found_wrong: dict[str, set[tuple[str, int, str]]] = field(default_factory=dict)
     found_good: dict[str, set[tuple[str, int]]] = field(default_factory=dict)
+    rules: dict[tuple[str, int], au.Rule] = field(default_factory=dict)
+    settings: dict[tuple[str, int], dict[str, dict[str, object]]] = field(default_factory=dict)
+    views: dict[tuple[str, int], Candidates] = field(default_factory=dict)
+    opened_by: dict[tuple[str, int], str] = field(default_factory=dict)
+    seen: dict[tuple[str, int], set[str]] = field(default_factory=dict)
 
     def round_of(self, stratum_key: str) -> int:
         return self.rounds.get(stratum_key, FIRST_ROUND)
@@ -148,8 +164,9 @@ class ReviewProject:
         """The live decision and the live verdicts of every candidate.
 
         Rows for clips that are not candidates are ignored. Refused: a live row naming an
-        unknown decision or class. A verdict row that does not fit its clip's live decision is
-        stale.
+        unknown decision or class, and stored round settings that cannot be read. A verdict row
+        that does not fit its clip's live decision is stale. A Good from a later round releases
+        a clip found wrong only when it counts in its group's run (`found_good`).
         """
         known = set(self.cands.keys)
         df = read_decisions(self.paths)
@@ -196,7 +213,7 @@ class ReviewProject:
             if not (k in verdicts and contaminates(verdicts[k], decisions[k])
                     and not contaminates(v, decisions[k])):
                 verdicts[k], vrows[k] = v, r
-        found, wrong = self._found(vf)
+        found, wrong, seen = self._found(vf)
         slips: dict[str, set[str]] = {}
         skips: dict[str, set[str]] = {}
         history: dict[str, dict[int, int]] = {}
@@ -205,16 +222,69 @@ class ReviewProject:
                 (slips if what == "slip" else skips).setdefault(s, set()).update(keys)
             elif what == "slip":
                 history.setdefault(s, {})[q] = len(keys)
-        return ReviewState(decisions=decisions, rows=rows, verdicts=verdicts, verdict_rows=vrows,
-                           stale_decisions=stale_d, stale_verdicts=len(with_rows - set(verdicts)),
-                           by_stratum=by_stratum, by_stratum_rows=by_rows, slips=slips,
-                           skips=skips, rounds=rounds, orders=read_orders(self.paths),
-                           history=history, found_wrong=wrong, found_good=good)
+        round_rows = read_round_rows(self.paths)
+        settings = {}
+        for (s, q), r in round_rows.items():
+            got = au.load_settings(r.get(SETTINGS_COLUMN, ""), f"spot-check round {q} of {s}")
+            if got is not None:
+                settings[(s, q)] = got
+        views = {sr: regroup(self.cands, got["audit"], f"round {sr[1]} of {sr[0]}")
+                 for sr, got in settings.items()}
+        st = ReviewState(decisions=decisions, rows=rows, verdicts=verdicts, verdict_rows=vrows,
+                         stale_decisions=stale_d, stale_verdicts=len(with_rows - set(verdicts)),
+                         by_stratum=by_stratum, by_stratum_rows=by_rows, slips=slips,
+                         skips=skips, rounds=rounds, orders=read_orders(self.paths),
+                         history=history, found_wrong=wrong, found_good=good,
+                         rules={sr: au.Rule.from_row(r, sr[1]) for sr, r in round_rows.items()},
+                         settings=settings, views=views,
+                         opened_by={sr: r.get("opened_by", "") for sr, r in round_rows.items()},
+                         seen=seen)
+        return replace(st, found_good=self._counting_goods(st))
+
+    def _counting_goods(self, st: ReviewState) -> dict[str, set[tuple[str, int]]]:
+        """`st.found_good` cut to the goods that count in their group's run, for the clips found
+        wrong in the same stratum in an earlier round; other clips keep theirs unchanged, as no
+        rule reads them. In the current round the run is the report's; in an earlier round it
+        is the start of that round's fixed order in which every clip has a verdict row from that
+        round."""
+        by_key = {s.key: s for s in self.strata()}
+        runs: dict[tuple[str, int], frozenset[str]] = {}
+        out: dict[str, set[tuple[str, int]]] = {}
+        for k, pairs in st.found_good.items():
+            found = st.found_wrong.get(k, set())
+            keep = set()
+            for s, q in pairs:
+                if not any(s2 == s and q > q2 for s2, q2, _ in found):
+                    keep.add((s, q))
+                    continue
+                if (s, q) not in runs:
+                    runs[(s, q)] = self._run(by_key.get(s), q, st)
+                if k in runs[(s, q)]:
+                    keep.add((s, q))
+            if keep:
+                out[k] = keep
+        return out
+
+    def _run(self, stratum: au.Stratum | None, round_no: int, st: ReviewState) -> frozenset[str]:
+        """The clips in a group's run in one round of a stratum (see `_counting_goods`)."""
+        if stratum is None:
+            return frozenset()
+        if round_no == st.round_of(stratum.key):
+            order = self.order(stratum, st)
+            k = stratum.key
+            checked = (set(st.by_stratum.get(k, {})) | st.slips.get(k, set())
+                       | st.skips.get(k, set()) | self.redecided(stratum, st))
+        else:
+            order = list(st.orders.get((stratum.key, round_no), {}))
+            checked = st.seen.get((stratum.key, round_no), set())
+        return au.group_runs(order, checked, self.view(stratum, st, round_no).group_of)
 
     def _found(self, vf: pd.DataFrame | None) -> tuple[dict[tuple[str, int, str], set[str]],
-                                                      dict[str, set[tuple[str, int, str]]]]:
+                                                      dict[str, set[tuple[str, int, str]]],
+                                                      dict[tuple[str, int], set[str]]]:
         """Per (stratum key, round, `slip` or `skip`), the clips a verdict found wrong and the
-        clips skipped; and per clip, the (stratum, round, marks stamp) of each slip.
+        clips skipped; per clip, the (stratum, round, marks stamp) of each slip; and per
+        (stratum key, round), the clips with any verdict row.
 
         Each row is judged against the decision it audited, so a slip found and then fixed by
         deciding the clip again stays counted where it was found. Rows made on another version
@@ -222,8 +292,9 @@ class ReviewProject:
         """
         out: dict[tuple[str, int, str], set[str]] = {}
         wrong: dict[str, set[tuple[str, int, str]]] = {}
+        seen: dict[tuple[str, int], set[str]] = {}
         if vf is None:
-            return out, wrong
+            return out, wrong, seen
         stamps: dict[str, str] = {}
         for _, r in vf.iterrows():
             k, v = str(r["clip_key"]), str(r["verdict"])
@@ -232,6 +303,7 @@ class ReviewProject:
             if str(r.get("clip_stamp", "")) != stamps[k]:
                 continue
             where = (str(r.get("stratum", "")), int(r[ROUND_COLUMN]))
+            seen.setdefault(where, set()).add(k)
             if v == SKIP:
                 out.setdefault((*where, "skip"), set()).add(k)
                 continue
@@ -243,7 +315,7 @@ class ReviewProject:
             if contaminates(v, audited):
                 out.setdefault((*where, "slip"), set()).add(k)
                 wrong.setdefault(k, set()).add((*where, str(r.get("annotation_stamp", ""))))
-        return out, wrong
+        return out, wrong, seen
 
     # ---------------------------------------------------------------------------- spot-check
 
@@ -260,17 +332,27 @@ class ReviewProject:
         names = self.bucket_names()
         return au.strata(self.schema, list(names), names, self.reject_buckets())
 
-    def group_name(self, reveal: bool = False) -> Callable[[str], str]:
-        """How a group is named: its value, or `group N` when the group column is blind and
-        `reveal` is off."""
-        if reveal or not self.cands.is_blind(self.cands.group_column):
+    def view(self, stratum: au.Stratum, state: ReviewState,
+             round_no: int | None = None) -> Candidates:
+        """The candidates as a round of the stratum groups them (default: the current round): by
+        the settings stored with the round, else by the current config."""
+        r = state.round_of(stratum.key) if round_no is None else round_no
+        return state.views.get((stratum.key, r), self.cands)
+
+    def group_name(self, reveal: bool = False,
+                   cands: Candidates | None = None) -> Callable[[str], str]:
+        """How a group of `cands` (default: the current grouping) is named: its value, or
+        `group N` when the group column is blind and `reveal` is off."""
+        c = cands or self.cands
+        if reveal or not c.is_blind(c.group_column):
             return str
-        names = blind_names(self.cands.group_of(k) for k in self.cands.keys)
+        names = blind_names(c.group_of(k) for k in c.keys)
         return lambda g: names.get(g, "group")
 
     def pool(self, stratum: au.Stratum, state: ReviewState) -> list[str]:
-        """The clips whose live decision falls in the stratum."""
-        return au.stratum_pool(stratum, state.decisions, self.cands, self.schema)
+        """The clips whose live decision falls in the stratum, as its current round groups
+        them."""
+        return au.stratum_pool(stratum, state.decisions, self.view(stratum, state), self.schema)
 
     def fixed(self, stratum: au.Stratum, state: ReviewState) -> dict[str, str]:
         """The fixed part of the stratum's current round order, with the decision id each clip
@@ -278,35 +360,62 @@ class ReviewProject:
         return state.orders.get((stratum.key, state.round_of(stratum.key)), {})
 
     def _fixed_groups(self, stratum: au.Stratum, state: ReviewState) -> set[str]:
-        return {self.cands.group_of(k) for k in self.fixed(stratum, state)}
+        c = self.view(stratum, state)
+        return {c.group_of(k) for k in self.fixed(stratum, state)}
+
+    def rule(self, stratum: au.Stratum, state: ReviewState) -> au.Rule:
+        """The settings the stratum's current round is judged by: those stored with the round,
+        else the current config's, which are stored when the round's order is first fixed."""
+        r = state.round_of(stratum.key)
+        return state.rules.get((stratum.key, r)) or au.Rule.from_config(self.cfg, r)
 
     def order(self, stratum: au.Stratum, state: ReviewState) -> list[str]:
-        """The current round's order: the fixed clips in place, then the clips of each group
-        whose pile is closed and whose order is not fixed yet, in the round's seeded order. A
-        group with an undecided clip is left out until it is decided."""
+        """The current round's fixed order. A closed group's clips enter it only through
+        `fix_order`, so nothing can read their places before they are fixed."""
+        return list(self.fixed(stratum, state))
+
+    def _pending(self, stratum: au.Stratum, state: ReviewState) -> list[str]:
+        """The clips of each group whose pile is closed and whose order is not fixed yet, in
+        candidate order."""
+        c = self.view(stratum, state)
         keep = set(self.pool(stratum, state)) | state.slips.get(stratum.key, set())
         fixed = self.fixed(stratum, state)
-        ready = au.closed_groups(state.decisions, self.cands) - self._fixed_groups(stratum, state)
-        return au.round_order(list(fixed),
-                              [k for k in self.cands.keys if k in keep and k not in fixed
-                               and self.cands.group_of(k) in ready], self.cfg,
-                              state.round_of(stratum.key))
+        ready = au.closed_groups(state.decisions, c) - self._fixed_groups(stratum, state)
+        return [k for k in c.keys if k in keep and k not in fixed and c.group_of(k) in ready]
+
+    def needs_fix(self, stratum: au.Stratum, state: ReviewState) -> bool:
+        """Whether a closed group of the current round has no fixed order yet."""
+        return bool(self._pending(stratum, state))
+
+    def _seeded(self, stratum: au.Stratum, state: ReviewState) -> list[str]:
+        """The fixed order, then the pending clips in the round's seeded order. Read only under
+        `spot_lock`, where it is fixed."""
+        return au.round_order(list(self.fixed(stratum, state)), self._pending(stratum, state),
+                              self.cfg, rule=self.rule(stratum, state))
 
     def uncovered(self, stratum: au.Stratum, state: ReviewState) -> list[str]:
         """The clips of the stratum that entered it after their group's order was fixed in the
         current round, so the round does not cover them."""
         fixed, done = self.fixed(stratum, state), self._fixed_groups(stratum, state)
-        return [k for k in self.pool(stratum, state)
-                if k not in fixed and self.cands.group_of(k) in done]
+        c = self.view(stratum, state)
+        return [k for k in self.pool(stratum, state) if k not in fixed and c.group_of(k) in done]
+
+    def open_groups(self, stratum: au.Stratum, state: ReviewState) -> dict[str, int]:
+        """The groups with decided clips in the stratum whose pile is not closed and whose order
+        is not fixed, each with how many of its clips are undecided."""
+        c = self.view(stratum, state)
+        skip = au.closed_groups(state.decisions, c) | self._fixed_groups(stratum, state)
+        groups = {c.group_of(k) for k in self.pool(stratum, state)} - skip
+        return {g: sum(c.group_of(k) == g and k not in state.decisions for k in c.keys)
+                for g in sorted(groups)}
 
     def coverage(self, stratum: au.Stratum, state: ReviewState) -> au.Coverage:
         """What the current round's order leaves out of the stratum (see `audit.Coverage`)."""
+        c = self.view(stratum, state)
         done = self._fixed_groups(stratum, state)
-        ready = au.closed_groups(state.decisions, self.cands)
-        waiting = [k for k in self.pool(stratum, state)
-                   if self.cands.group_of(k) not in done | ready]
-        undecided = [k for k in self.cands.keys if k not in state.decisions
-                     and self.cands.group_of(k) not in done]
+        ready = au.closed_groups(state.decisions, c)
+        waiting = [k for k in self.pool(stratum, state) if c.group_of(k) not in done | ready]
+        undecided = [k for k in c.keys if k not in state.decisions and c.group_of(k) not in done]
         return au.Coverage(waiting=len(waiting), undecided=len(undecided),
                            uncovered=len(self.uncovered(stratum, state)))
 
@@ -315,28 +424,53 @@ class ReviewProject:
         return {k for k, did in self.fixed(stratum, state).items() if state.live_id(k) != did}
 
     def report(self, stratum: au.Stratum, state: ReviewState) -> au.StratumReport:
+        """The current round's result, judged by the round's stored rule and grouped by its
+        stored settings. Notes say so when the current config differs from them."""
         key = stratum.key
-        return au.stratum_report(self.cfg, stratum, self.order(stratum, state),
-                                 state.by_stratum.get(key, {}), state.decisions, self.cands,
-                                 state.slips.get(key, set()), skips=state.skips.get(key, set()),
-                                 redecided=self.redecided(stratum, state),
-                                 round_no=state.round_of(key), history=state.history.get(key),
-                                 coverage=self.coverage(stratum, state))
+        rule = self.rule(stratum, state)
+        # A closed group with no fixed order yet is judged as not checked yet.
+        judged = self.order(stratum, state) + self._pending(stratum, state)
+        rep = au.stratum_report(self.cfg, stratum, judged,
+                                state.by_stratum.get(key, {}), state.decisions,
+                                self.view(stratum, state),
+                                state.slips.get(key, set()), skips=state.skips.get(key, set()),
+                                redecided=self.redecided(stratum, state),
+                                history=state.history.get(key),
+                                coverage=self.coverage(stratum, state), rule=rule,
+                                uncovered=self.uncovered(stratum, state),
+                                open_groups=self.open_groups(stratum, state),
+                                gated=key in {s.key for s in self.gated_strata()})
+        notes = [rule.note_if_changed(au.Rule.from_config(self.cfg, rule.round_no))]
+        stored = state.settings.get((key, state.round_of(key)))
+        if stored is not None:
+            notes += au.settings_notes(stored, au.round_settings(self.cfg), rule.round_no)
+        rep.notes[:0] = [n for n in notes if n]
+        return rep
 
-    def _fix_order(self, stratum: au.Stratum, state: ReviewState) -> None:
-        """Fix the place of every clip of the current round's order not fixed yet, unless the
-        round already failed, which nothing later can change. The caller holds `spot_lock`."""
-        if self.report(stratum, state).failed:
-            return
+    def _fix_order(self, stratum: au.Stratum, state: ReviewState, reviewer: str = "") -> None:
+        """Fix the place of every clip of the current round's order not fixed yet, whatever the
+        round's result, so every clip shown or judged has its place. The round's rule and
+        settings are stored with its first fixed clips; a round stored without settings gets
+        the current ones, with its own rule. The caller holds `spot_lock`."""
         fixed = self.fixed(stratum, state)
-        tail = [k for k in self.order(stratum, state) if k not in fixed and k in state.decisions]
-        append_order(self.paths, stratum.key, state.round_of(stratum.key),
-                     [(k, state.live_id(k)) for k in tail])
+        tail = [k for k in self._seeded(stratum, state)
+                if k not in fixed and k in state.decisions]
+        r = state.round_of(stratum.key)
+        rule = self.rule(stratum, state)
+        settings = au.dump_settings(au.round_settings(self.cfg, rule))
+        if (fixed or tail) and (stratum.key, r) not in state.rules:
+            append_round(self.paths, stratum.key, r, reviewer, rule.as_row(),
+                         FIRST if r == FIRST_ROUND else "", settings)
+        elif (fixed or tail) and (stratum.key, r) not in state.settings:
+            append_round(self.paths, stratum.key, r, reviewer, settings=settings)
+        append_order(self.paths, stratum.key, r, [(k, state.live_id(k)) for k in tail])
 
-    def fix_order(self, stratum: au.Stratum) -> None:
-        """Fix the current round's order as it stands, before a clip of it is shown."""
+    def fix_order(self, stratum: au.Stratum, reviewer: str = "") -> dict[str, str]:
+        """Fix the current round's order as it stands, before a clip of it is shown; the fixed
+        order after it, with the decision id each clip entered it with."""
         with spot_lock(self.paths):
-            self._fix_order(stratum, self.state())
+            self._fix_order(stratum, self.state(), reviewer)
+            return self.fixed(stratum, self.state())
 
     def record_verdict(self, key: str, verdict: str, stratum: au.Stratum, *, decision_id: str,
                        round_no: int, fields: Mapping[str, object]) -> dict[str, str]:
@@ -364,18 +498,38 @@ class ReviewProject:
                                        "round's order, so it counts as wrong in this round and "
                                        "takes no verdict.")
             if key not in state.decisions or not stratum.holds(
-                    state.decisions[key], self.cands.bucket_of(key), self.schema):
+                    state.decisions[key], self.view(stratum, state).bucket_of(key), self.schema):
                 raise ValueError(f"the clip's decision is not in the stratum {stratum.label!r}")
-            if key not in self.order(stratum, state):
+            if key not in self._seeded(stratum, state):
                 raise DecisionConflict("this clip is not in this round's order: its group still "
                                        "has undecided clips, or it entered the stratum after its "
                                        "group's order was fixed. The verdict was not saved.")
-            self._fix_order(stratum, state)
+            self._fix_order(stratum, state, str(fields.get("reviewer", "")))
 
         return record_verdict(self.paths, key, verdict,
                               stamps=self.verdict_stamps(key, decision_id),
                               fields={**fields, "stratum": stratum.key, ROUND_COLUMN: round_no},
                               before=before)
+
+    def undo_last_verdict(self, reviewer: str, seen_id: str | None = None) -> str | None:
+        """Remove `reviewer`'s last verdict (see `ledger.undo_last_verdict`); its clip key, or
+        None when they have none. Also refused with DecisionConflict: a Good whose group already
+        has a result in the verdict's round (clean, not clean, or a census), since taking it
+        back could change that result."""
+        by_key = {s.key: s for s in self.strata()}
+
+        def before(row: Mapping[str, str]) -> None:
+            stratum = by_key.get(row["stratum"])
+            if stratum is None:
+                return
+            state = self.state()
+            rep = self.report(stratum, state)
+            ga = rep.groups.get(self.view(stratum, state).group_of(row["clip_key"]))
+            if ga is not None and ga.state in (au.CLEAN, au.NOT_CLEAN):
+                raise DecisionConflict("this Good stays: its group already has a result in this "
+                                       "round, and taking the verdict back could change it.")
+
+        return undo_last_verdict(self.paths, reviewer, seen_id, before)
 
     def waiting_for_new_round(self, stratum: au.Stratum, state: ReviewState) -> list[str]:
         """The clips of the current round still holding the decision this round saw: the fixed
@@ -387,16 +541,17 @@ class ReviewProject:
     def new_round_allowed(self, stratum: au.Stratum, state: ReviewState) -> bool:
         """Whether a new round may start: a group is not clean in the current round and every
         clip of the round's order has been reopened or decided again since the round saw it; or
-        every group is clean and some clips entered the stratum after their group's order was
-        fixed, which only a new round covers. Each round spends its own share of the error."""
+        every group in the order is clean and some clips entered the stratum after their group's
+        order was fixed, which only a new round covers. Each round spends its own share of the
+        error."""
         rep = self.report(stratum, state)
         if rep.failed:
             return not self.waiting_for_new_round(stratum, state)
-        return rep.passed and bool(self.uncovered(stratum, state))
+        return rep.clean_so_far and bool(self.uncovered(stratum, state))
 
     def start_round(self, stratum: au.Stratum, reviewer: str) -> int:
-        """Start the stratum's next round; its number. Refused with DecisionConflict when
-        `new_round_allowed` does not hold."""
+        """Start the stratum's next round, stored with the current config's rule and settings;
+        its number. Refused with DecisionConflict when `new_round_allowed` does not hold."""
         with spot_lock(self.paths):
             state = self.state()
             if not self.new_round_allowed(stratum, state):
@@ -404,16 +559,18 @@ class ReviewProject:
                                        "round and every clip in this round's order has been "
                                        "reopened or decided again, or when every group is clean "
                                        "and some clips are not covered by this round.")
+            failed = self.report(stratum, state).failed
             nxt = state.round_of(stratum.key) + 1
-            append_round(self.paths, stratum.key, nxt, reviewer)
+            rule = au.Rule.from_config(self.cfg, nxt)
+            append_round(self.paths, stratum.key, nxt, reviewer, rule.as_row(),
+                         NOT_CLEAN_BEFORE if failed else COVERAGE,
+                         au.dump_settings(au.round_settings(self.cfg, rule)))
             return nxt
 
     # ------------------------------------------------------------------------------ training
 
-    def gates(self, state: ReviewState) -> list[tuple[au.Stratum, bool, list[str]]]:
-        """The training gates: per gated stratum, whether its current round is clean and the clips
-        it holds: every clip of the stratum while the round is not clean, else those not in the
-        round's order.
+    def gated_strata(self) -> list[au.Stratum]:
+        """The strata a training gate holds.
 
         `training.hold_strata` names strata whose clips train only once the stratum is clean;
         `training.hold_rejects` does the same for rejected clips. With
@@ -426,18 +583,60 @@ class ReviewProject:
             buckets = self.reject_buckets()
             gated += ([by_key[f"{au.REJECTED_BUCKET_PREFIX}{b}"] for b in buckets] if buckets
                       else [by_key[au.REJECTED]])
+        return gated
+
+    def carried(self, stratum: au.Stratum, state: ReviewState) -> set[str]:
+        """While a round opened to cover late clips is not yet clean, the clips the clean round
+        before it covered, still holding the decision they entered that round's order with."""
+        r = state.round_of(stratum.key)
+        if r == FIRST_ROUND or state.opened_by.get((stratum.key, r)) != COVERAGE:
+            return set()
+        prev = state.orders.get((stratum.key, r - 1), {})
+        return {k for k, did in prev.items() if state.live_id(k) == did}
+
+    def gates(self, state: ReviewState) -> list[tuple[au.Stratum, au.StratumReport,
+                                                      dict[str, str]]]:
+        """The training gates: per gated stratum, its current round's report and the clips it
+        holds, each with the reason.
+
+        A round that is not clean holds every clip of the stratum. A round whose groups in the
+        order are all clean holds the clips not in its order: clips of a group whose pile is
+        still open, and clips that entered after their group's order was fixed. A round opened
+        to cover late clips holds, until it is clean, only the clips the clean round before it
+        did not cover (`carried`); if it is not clean, it holds every clip again.
+        """
         out = []
-        for st in gated:
-            clean = self.report(st, state).passed
+        for st in self.gated_strata():
+            rep = self.report(st, state)
             pool = self.pool(st, state)
-            covered = set(self.order(st, state)) if clean else set()
-            out.append((st, clean, [k for k in pool if k not in covered]))
+            if rep.failed:
+                covered: set[str] = set()
+            elif rep.clean_so_far:
+                covered = set(self.order(st, state)) | self.carried(st, state)
+            else:
+                covered = self.carried(st, state)
+            waiting = set(self.open_groups(st, state))
+            late = set(self.uncovered(st, state))
+            group_of = self.view(st, state).group_of
+            held = {}
+            for k in pool:
+                if k in covered:
+                    continue
+                if not rep.failed and group_of(k) in waiting:
+                    held[k] = (f"its group still has undecided clips, so no round of {st.label} "
+                               "has checked it yet")
+                elif not rep.failed and rep.clean_so_far and k in late:
+                    held[k] = f"not covered by a clean round of {st.label}"
+                else:
+                    held[k] = f"waits for a clean round of {st.label}"
+            out.append((st, rep, held))
         return out
 
     def found_wrong_unchanged(self, state: ReviewState) -> list[str]:
         """The clips a verdict found wrong whose live marks are the marks it judged (a blank stamp
         matches nothing), and that no later round of the same stratum has found right on the
-        live decision. A clip whose live verdict finds it wrong is left out: it fails already."""
+        live decision with a Good that counts in its group's run. A clip whose live verdict finds
+        it wrong is left out: it fails already."""
         out = []
         for k, found in state.found_wrong.items():
             if k not in state.rows or (k in state.verdicts
@@ -452,14 +651,11 @@ class ReviewProject:
         return out
 
     def held(self, state: ReviewState) -> dict[str, str]:
-        """The clips kept out of training although decided, each with the reason: a gate whose
-        stratum is not clean or whose round does not cover the clip, or marks a verdict found
-        wrong and that are unchanged."""
+        """The clips kept out of training although decided, each with the reason: a gate (see
+        `gates`), or marks a verdict found wrong and that are unchanged."""
         out = {}
-        for st, clean, keys in self.gates(state):
-            why = (f"not covered by a clean round of {st.label}" if clean
-                   else f"waits for a clean round of {st.label}")
-            out.update(dict.fromkeys(keys, why))
+        for _, _, keys in self.gates(state):
+            out.update(keys)
         out.update(dict.fromkeys(self.found_wrong_unchanged(state), FOUND_WRONG_REASON))
         return out
 
@@ -470,17 +666,20 @@ class ReviewProject:
         if not gates:
             out.append("Training gates: none. A decided clip trains unless a verdict found its "
                        "marks wrong.")
-        for st, clean, keys in gates:
+        for st, rep, keys in gates:
             what = (f"rejects with bucket {st.bucket}" if st.kind == REJECT and st.bucket
                     else st.label)
             r = state.round_of(st.key)
-            if not clean:
+            carried = len(self.carried(st, state))
+            if rep.failed or not rep.clean_so_far:
+                kept = (f"; the {carried} clip(s) round {r - 1} covered keep training"
+                        if carried and not rep.failed else "")
                 out.append(f"Training gate on {what}: closed, {len(keys)} clip(s) held until "
-                           f"round {r} of the stratum is clean.")
+                           f"round {r} of the stratum is clean{kept}.")
             elif keys:
-                out.append(f"Training gate on {what}: open, round {r} of the stratum is clean; "
-                           f"{len(keys)} clip(s) not in its order are held until a round covers "
-                           "them.")
+                out.append(f"Training gate on {what}: open, round {r} of the stratum is clean for "
+                           f"every group in its order; {len(keys)} clip(s) not in its order are "
+                           "held until a round covers them.")
             else:
                 out.append(f"Training gate on {what}: open, round {r} of the stratum is clean.")
         n = len(self.found_wrong_unchanged(state))

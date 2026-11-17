@@ -649,9 +649,10 @@ def test_the_view_height_is_y_ref_unless_the_view_holds_something_louder(tmp_pat
 
 # =============================================================== the whole page
 
-def test_a_marks_file_that_cannot_be_read_stops_the_page_and_is_not_rewritten(tmp_path):
+@pytest.mark.parametrize("body", ["name,start_seconds,stop_seconds,channel\npulse,1.0,1.0,-1\n",
+                                  "not,a,marks\n"])
+def test_a_marks_file_that_cannot_be_read_stops_the_page_and_is_not_rewritten(tmp_path, body):
     root = make_project(tmp_path)
-    body = "name,start_seconds,stop_seconds,channel\npulse,1.0,1.0,-1\n"
     marks_file(root).write_text(body)
     at = ok(full_app(root).run())
     assert any("cannot be opened safely" in e.value for e in at.error)

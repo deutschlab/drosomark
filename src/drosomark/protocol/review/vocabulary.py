@@ -11,7 +11,8 @@ A decision is about one whole clip:
 A verdict judges one decided clip in the spot-check: `good`, `not_song`, `missed_<class>` for any
 class, and `<class>_off` for a class the clip carries marks of (a point off its event, or an
 interval whose edges are off). A rejected clip is judged only for missed classes. `skip` records
-a clip that could not be shown; it is not a verdict and is never counted.
+a clip that could not be shown; it is not a verdict and never keeps a clip out of training, and
+the spot-check counts it as wrong.
 """
 from __future__ import annotations
 

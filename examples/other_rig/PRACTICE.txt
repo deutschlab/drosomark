@@ -1,0 +1,1 @@
+This folder is a practice set for a one-channel, 44.1 kHz rig. Mark or review it, then compare your marks with answers.csv. Nothing here is sent back.

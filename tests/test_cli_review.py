@@ -118,9 +118,10 @@ def test_audit_report_prints_counts_bounds_and_whether_each_group_is_short(capsy
     assert code == 0
     assert "2 candidate(s), 2 with a live decision, 1 with a live spot-check verdict" in out
     assert "Accepted clips, round 1: 1 clip(s), 1 checked, 0 skipped." in out
-    assert "All groups together: 1 of 1 counted as wrong; exact one-sided 99% " \
+    assert "All groups together: 1 of 1 counted as wrong; one-sided 99.5% " \
            "upper bound 100.0%" in out
-    assert "group 1: all 1 checked, 1 wrong (100.0%), the exact share with no bound" in out
+    assert "group 1: all 1 checked, 1 wrong (100.0%), the exact share of these clips with no " \
+           "bound" in out
     assert "GENOTYPE_HIDDEN" not in out, "a blind group is not named by default"
     assert "training: 0 accepted, 1 negative, 0 undecided, 0 uncertain, 1 failed spot-check, " \
            "0 held" in out
@@ -129,7 +130,7 @@ def test_audit_report_prints_counts_bounds_and_whether_each_group_is_short(capsy
     assert "Checkpoints of round 1: a group is clean with none wrong among its first 125" in out
     assert ("this rule calls the group clean with probability at most 0.498%, within the 0.5% "
             "round 1 may spend") in out
-    assert "so all rounds together stay within 1%." in out
+    assert "so all rounds together stay within 1%, each round judged by its own settings." in out
 
 
 def test_audit_report_names_every_group_when_asked(capsys, tmp_path):

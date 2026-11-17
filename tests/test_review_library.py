@@ -26,7 +26,7 @@ from drosomark.protocol.review.candidates import (
 from drosomark.protocol.review.project import ReviewProject
 from drosomark.protocol.review.training import training_status
 from drosomark.schema import LabelSchema
-from drosomark.stats.bounds import clopper_pearson_upper
+from drosomark.stats.bounds import clopper_pearson_upper, round_alpha
 
 SCHEMA = load_config().schema
 
@@ -622,7 +622,7 @@ def test_verdict_undo_removes_only_the_reviewers_own_last_verdict(tmp_path):
     rp = project(make_project(tmp_path))
     assert lg.undo_last_verdict(rp.paths, "r1") is None
     lg.record_verdict(rp.paths, KEY_PULSE, "good", stamps={}, fields={"reviewer": "r1"})
-    lg.record_verdict(rp.paths, KEY_PULSE, "not_song", stamps={}, fields={"reviewer": "r1"})
+    lg.record_verdict(rp.paths, KEY_PULSE, "good", stamps={}, fields={"reviewer": "r1"})
     lg.record_verdict(rp.paths, KEY_EMPTY, "good", stamps={}, fields={"reviewer": "r2"})
     assert lg.undo_last_verdict(rp.paths, "r1") == KEY_PULSE
     left = pd.read_csv(rp.paths.audit, dtype=str)
@@ -815,8 +815,14 @@ def report(rp, key="accepted"):
     return rp.report(stratum(rp, key), rp.state())
 
 
+def shown(rp, key="accepted"):
+    """The round's order as the app shows it: fixed first, then read."""
+    rp.fix_order(stratum(rp, key), "r1")
+    return rp.order(stratum(rp, key), rp.state())
+
+
 def group_order(rp, g, key="accepted"):
-    return [k for k in rp.order(stratum(rp, key), rp.state()) if rp.cands.group_of(k) == g]
+    return [k for k in shown(rp, key) if rp.cands.group_of(k) == g]
 
 
 def test_each_stratum_holds_exactly_its_clips(tmp_path):
@@ -844,7 +850,7 @@ def test_each_stratum_holds_exactly_its_clips(tmp_path):
 def test_the_audit_order_is_seeded_by_the_audit_seed_not_the_review_seed(tmp_path):
     rp = _many(tmp_path, 30, groups=("A",), clusters=30)
     _decided(rp, n_accept=30)
-    order = rp.order(stratum(rp, "accepted"), rp.state())
+    order = shown(rp)
     a = rp.cfg["audit"]
     assert order == seeded_order(rp.cands.keys, a["seed"])
     assert order != seeded_order(rp.cands.keys, a["review_seed"])
@@ -859,19 +865,20 @@ def test_the_bound_per_group_is_the_exact_clopper_pearson_bound_of_stats_bounds(
     for k, v in zip(rp.cands.keys, verdicts, strict=True):
         check(rp, k, v)
     rep = report(rp)
-    conf = rp.cfg["audit"]["conf"]
+    level = 1 - round_alpha(rp.cfg["audit"]["conf"], 1)
+    assert rep.level == pytest.approx(level) and level == pytest.approx(0.995)
     for g in ("A", "B"):
         ks = [k for k in rp.cands.keys if rp.cands.group_of(k) == g]
         bad = sum(v != "good" for k, v in zip(rp.cands.keys, verdicts, strict=True)
                   if rp.cands.group_of(k) == g)
         ga = rep.groups[g]
         assert (ga.counted, ga.flagged) == (len(ks), bad), "a skip counts as wrong"
-        assert ga.upper == clopper_pearson_upper(bad, len(ks), conf)
+        assert ga.upper == clopper_pearson_upper(bad, len(ks), level)
     assert rep.groups["A"].census, "every clip of A is decided and judged"
     assert not rep.groups["B"].census and rep.groups["B"].incomplete, "a census rests on no skip"
     assert rep.groups["B"].state == au.NOT_CLEAN
     assert rep.pooled.n_audited == 10 and rep.pooled.n_flagged == 3 and rep.n_skipped == 1
-    assert rep.pooled.upper == clopper_pearson_upper(3, 10, conf)
+    assert rep.pooled.upper == clopper_pearson_upper(3, 10, level)
     assert rep.groups["B"].n_skipped == 1 and rep.groups["A"].n_skipped == 0
 
 
@@ -968,7 +975,7 @@ def test_a_fully_checked_small_group_is_a_census_with_its_exact_rate(tmp_path):
     rep = report(rp)
     text = "\n".join(au.report_lines(rep))
     assert rep.closed and rep.passed
-    assert "A: all 2 checked, 0 wrong (0.0%), the exact share with no bound" in text
+    assert "A: all 2 checked, 0 wrong (0.0%), the exact share of these clips with no bound" in text
     assert "clean, as it is below the tolerance of 5.0%" in text
     assert "Every group passed" in text
     rp = _many(tmp_path / "b", 4)
@@ -1194,10 +1201,11 @@ def test_the_estimand_and_the_checkpoint_rule_are_said_plainly(tmp_path):
     rp = _many(tmp_path, 4)
     _decided(rp, n_accept=4)
     text = "\n".join(au.report_lines(report(rp)))
-    assert "share of the group's decided clips that would teach something wrong" in text
+    assert "share of the group's clips in this stratum that would teach something wrong" in text
     assert "averaged over clusters" not in text and "spread" not in text
     assert "cluster bootstrap below the tolerance" in text
-    assert "A group checked in full is a census: its exact share, with no bound." in text
+    assert ("A group whose order is checked in full is a census: the exact share for the clips in "
+            "its order, with no bound, and no claim about clips not yet recorded.") in text
     assert "covers the clips in the round's order" in text
     assert "A clip that enters the stratum after its group's order is fixed is not covered" in text
     assert "Checkpoints of round 1: a group is clean with none wrong among its first 125, at " \
@@ -1206,12 +1214,13 @@ def test_the_estimand_and_the_checkpoint_rule_are_said_plainly(tmp_path):
     assert ("When each clip in the order is wrong with a chance equal to the tolerance of 5.0%, "
             "this rule calls the group clean with probability at most 0.498%, within the 0.5% "
             "round 1 may spend. Each round may spend half of what the round before it could, so "
-            "all rounds together stay within 1%.") in text
+            "all rounds together stay within 1%, each round judged by its own settings.") in text
     assert "Reading the bound after every clip" not in text
     unclustered = _many(tmp_path / "u", 4, settings={"audit": {"cluster_column": None}})
     _decided(unclustered, n_accept=4)
     plain = "\n".join(au.report_lines(report(unclustered)))
-    assert "share of the group's decided clips" in plain and "cluster bootstrap" not in plain
+    assert "share of the group's clips in this stratum" in plain
+    assert "cluster bootstrap" not in plain
 
 
 def test_the_reject_report_counts_seconds_and_leaves_out_an_unreadable_clip():
@@ -1264,7 +1273,7 @@ def test_a_stratum_gate_holds_its_clips_until_the_stratum_is_clean(tmp_path):
     assert set(table.loc[held, "status"]) == {"held"} and not table.loc[held, "trains"].any()
     assert set(table.loc[rp.cands.keys[6:], "status"]) == {"negative"}
     assert "closed, 6 clip(s) held" in rp.gate_lines(st)[0]
-    for k in rp.order(stratum(rp, "absent:sine"), st):
+    for k in shown(rp, "absent:sine"):
         check(rp, k, "good", stratum="absent:sine")
     st = rp.state()
     assert report(rp, "absent:sine").passed
