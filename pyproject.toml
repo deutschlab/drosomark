@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.24"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
@@ -7,6 +7,8 @@ name = "drosomark"
 version = "0.0.1"
 description = "Hand-marking and proposal-review tools for multichannel Drosophila song recordings, with a binomial spot-check of reviewed clips and a versioned marking protocol."
 readme = "README.md"
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 keywords = ["annotation", "bioacoustics", "drosophila", "courtship song", "audio segmentation",
             "labelling", "quality control"]
@@ -46,7 +48,7 @@ exclude = ["src/drosomark/examples/*/annotations/", "src/drosomark/examples/*/re
 
 [tool.hatch.build.targets.sdist]
 include = ["src/", "docs/", "scripts/", "tests/", ".github/workflows/", "README.md",
-           "pyproject.toml", "CITATION.cff", ".gitattributes", ".gitignore"]
+           "pyproject.toml", "CITATION.cff", "LICENSE", ".gitattributes", ".gitignore"]
 exclude = ["src/drosomark/examples/*/annotations/", "src/drosomark/examples/*/review/",
            "src/drosomark/examples/*/returns/", "**/__pycache__/"]
 

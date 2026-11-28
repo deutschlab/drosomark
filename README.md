@@ -18,8 +18,7 @@ recording with point and interval events.
 Both apps run in the browser, on any number of channels and any sample rate, with label classes
 and settings from one YAML file.
 
-**Pre-release.** The commands and file formats may still change, and there is no licence yet,
-so ask before reusing the code.
+**Pre-release.** The commands and file formats may still change.
 
 ## Install
 
@@ -159,3 +158,7 @@ uv pip install -e ".[app,hdf5,dev]"   # -e: edits to the source take effect with
 
 `scripts/build_docs.py` rewrites the parts of `docs/` generated from the code: the settings
 reference, the key tables and the checkpoint table. A test fails when any of them is stale.
+
+## Licence
+
+BSD 3-Clause; see [LICENSE](LICENSE). To cite drosomark, use [CITATION.cff](CITATION.cff).

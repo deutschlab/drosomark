@@ -376,5 +376,16 @@ def test_the_sdist_carries_the_docs_and_the_metadata_names_the_repository():
     project = meta["project"]
     assert project["urls"]["Repository"] == "https://github.com/deutschlab/drosomark"
     assert project["version"] == "0.0.1" and project["keywords"]
-    assert not any("License" in c for c in project["classifiers"])
-    assert "license" not in project
+    # One licence, stated once: the SPDX expression, not a classifier as well.
+    assert project["license"] == "BSD-3-Clause" and project["license-files"] == ["LICENSE"]
+    assert not any(c.startswith("License ::") for c in project["classifiers"])
+    assert "LICENSE" in meta["tool"]["hatch"]["build"]["targets"]["sdist"]["include"]
+    import yaml
+    cff = yaml.safe_load((REPO / "CITATION.cff").read_text(encoding="utf-8"))
+    assert cff["license"] == "BSD-3-Clause"
+    # The copyright holder is the cited author.
+    author = cff["authors"][0]
+    text = (REPO / "LICENSE").read_text(encoding="utf-8")
+    assert text.startswith("BSD 3-Clause License\n")
+    assert f"Copyright (c) 2026, {author['given-names']} {author['family-names']}\n" in text
+    assert "Neither the name of the copyright holder" in text
