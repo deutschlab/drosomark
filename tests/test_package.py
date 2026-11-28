@@ -102,6 +102,13 @@ def test_ci_runs_every_python_the_package_claims_on_three_systems_with_read_only
     assert min(claimed, key=lambda v: tuple(map(int, v.split(".")))) == \
         meta["requires-python"].removeprefix(">=")
     assert set(matrix["os"]) == {"ubuntu-latest", "macos-latest", "windows-latest"}
+    legs = {(o, v) for o in matrix["os"] for v in matrix["python"]} - {
+        (e["os"], e["python"]) for e in matrix.get("exclude", [])}
+    newest = max(claimed, key=lambda v: tuple(map(int, v.split("."))))
+    # Every claimed Python on Linux and macOS; Windows on the newest one.
+    assert {v for o, v in legs if o == "ubuntu-latest"} == set(claimed)
+    assert {v for o, v in legs if o == "macos-latest"} == set(claimed)
+    assert {v for o, v in legs if o == "windows-latest"} == {newest}
     uses = [s["uses"] for s in job["steps"] if "uses" in s]
     # Each action is taken at a major-version tag.
     assert uses and all(u.rsplit("@", 1)[1].lstrip("v").isdigit() for u in uses), uses

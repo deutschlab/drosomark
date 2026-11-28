@@ -14,6 +14,13 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python: ["3.11", "3.12", "3.13"]
+        # Windows runs the newest Python only: its jobs take about twice as long, and what differs
+        # there is the file system, not the Python version.
+        exclude:
+          - os: windows-latest
+            python: "3.11"
+          - os: windows-latest
+            python: "3.12"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -25,11 +32,11 @@ jobs:
       - name: Lint
         run: python -m ruff check .
       - name: Test
-        # The slow simulations run on one leg only.
+        # The slow simulations run on one leg only. --durations lists the 20 slowest tests.
         shell: bash
         run: |
           if [ "${{ matrix.os }}" = "ubuntu-latest" ] && [ "${{ matrix.python }}" = "3.12" ]; then
-            python -m pytest --run-slow
+            python -m pytest --run-slow --durations=20
           else
-            python -m pytest
+            python -m pytest --durations=20
           fi
