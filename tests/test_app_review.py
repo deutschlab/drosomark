@@ -233,6 +233,12 @@ def test_each_decision_button_is_keyed_by_its_clip_and_has_its_key(tmp_path):
     assert at.button(key=f"accept_{s}").proto.type != "primary", "no decision is the default"
 
 
+def just_pressed(at, stamp: str) -> None:
+    """Make the last press of this kind count as just now, however slowly the runner draws the
+    page between two clicks (a slow CI machine can take longer than the gap)."""
+    at.session_state[stamp] = datetime.now(UTC) + timedelta(seconds=60)
+
+
 def test_a_second_decision_straight_after_the_first_is_ignored(tmp_path):
     root = make_project(tmp_path, settings={"review": {"min_decision_gap_s": 1.0}})
     at = ok(app(root).run())
@@ -240,6 +246,7 @@ def test_a_second_decision_straight_after_the_first_is_ignored(tmp_path):
     at.button(key=f"uncertain_{sk(first)}").click().run()
     second = shown_key(ok(at))
     assert second != first
+    just_pressed(at, "_last_decided_at")
     at.button(key=f"uncertain_{sk(second)}").click().run()
     ok(at)
     assert decisions(root)["clip_key"].tolist() == [first]
@@ -494,6 +501,7 @@ def test_a_double_undo_reopens_one_clip_not_two(tmp_path):
         at.button(key=f"uncertain_{sk(shown_key(at))}").click().run()
         time.sleep(1.0)
     at.button(key=f"undo_{sk(shown_key(at))}").click().run()
+    just_pressed(at, "_last_undo_at")
     at.button(key=f"undo_{sk(shown_key(at))}").click().run()
     ok(at)
     assert len(decisions(root)) == 1, "a second undo straight after the first reopened another"
@@ -1051,6 +1059,7 @@ def test_accept_anyway_pressed_straight_after_the_question_is_ignored(tmp_path):
     root = make_project(tmp_path, settings={"review": {"min_decision_gap_s": 1.0}})
     at = to_pulse_clip(ok(app(root).run()))
     at.button(key=f"accept_{sk(KEY_PULSE)}").click().run()
+    just_pressed(at, "_last_decided_at")
     at.button(key=f"accept_anyway_{sk(KEY_PULSE)}").click().run()
     ok(at)
     assert not (root / "review" / "decisions.csv").exists()
@@ -1476,13 +1485,11 @@ def test_a_double_press_of_a_verdict_keeps_it_asking_so_the_next_press_saves_it(
     at.sidebar.radio(key="stratum").set_value("absent:sine").run()
     button = f"v_missed_sine_{sk(KEY_PULSE, AUDIT_SEED)}"
     at.button(key=button).click().run()
-    # Pin the first press to the far side of "now", so the second lands inside the gap however
-    # slowly the runner draws the page; then move it back past the gap for the third.
-    at.session_state["_last_verdict_at"] = datetime.now(UTC) + timedelta(seconds=60)
+    just_pressed(at, "_last_verdict_at")
     at.button(key=button).click().run()
     assert not (root / "review" / "audit.csv").exists()
     assert at.button(key=button).label == "Sure? missed sine", "the double press disarmed it"
-    at.session_state["_last_verdict_at"] = datetime.now(UTC) - timedelta(seconds=60)
+    at.session_state["_last_verdict_at"] = datetime.now(UTC) - timedelta(seconds=60)  # gap passed
     ok(at.button(key=button).click().run())
     assert verdicts(root)["verdict"].tolist() == ["missed_sine"]
 
