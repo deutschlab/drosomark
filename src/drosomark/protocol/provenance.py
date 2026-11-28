@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.metadata
+import json
 import platform
 import re
 import subprocess
@@ -301,3 +302,10 @@ def read_log(path: str | Path) -> dict:
         # Fields first, so a field named `line`, `kind` or `utc` cannot override them.
         out.append({**fields, "line": i, "kind": kind, "utc": tokens[0]})
     return {"records": out, "torn_last_line": torn}
+
+
+def resolved_config_sha256(settings: Mapping[str, object]) -> str:
+    """sha256 of the settings in force, defaults and overrides together, as canonical JSON, so
+    the packaged defaults have a hash too. Pass `Config.raw`."""
+    text = json.dumps(settings, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()

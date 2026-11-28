@@ -8,19 +8,25 @@ written; `read_annotation` reads for scoring and also accepts other tools' files
 from __future__ import annotations
 
 import hashlib
+import io
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from pandas._libs.parsers import STR_NA_VALUES
 
-from drosomark._io import atomic_csv
+from drosomark._io import atomic_bytes, csv_bytes, file_lock
 from drosomark.protocol.names import check_clip_key
 from drosomark.schema import LabelClass, LabelSchema
 
 CHANNEL = "channel"
 COLUMNS = ["name", "start_seconds", "stop_seconds", CHANNEL]
 ANNOTATION_SUFFIX = "_annotations.csv"
+# Every writer of a marks file holds this folder's lock, `<folder>/.marks.lock`, so a sign-off
+# holds one lock for all its clips instead of one open file per clip.
+FOLDER_LOCK = ".marks"
 # Round-trip tolerance for n / fs read back as a sample: the larger of a floor and a few float
 # steps at n, since the float error grows with n.
 GRID_TOL_SAMPLES = 1e-6
@@ -285,52 +291,92 @@ def annotation_path(annotator_dir: str | Path, clip_key: str,
     return Path(annotator_dir) / f"{check_clip_key(clip_key)}{suffix}"
 
 
+def folder_lock(folder: str | Path,
+                timeout_s: float | None = None) -> AbstractContextManager[None]:
+    """The lock every writer of a marks file in `folder` holds (see `FOLDER_LOCK`)."""
+    target = Path(folder) / FOLDER_LOCK
+    return file_lock(target) if timeout_s is None else file_lock(target, timeout_s)
+
+
 def fingerprint(path: str | Path) -> str | None:
     """sha256 of a marks file, or None when there is none."""
     path = Path(path)
-    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+    return sha256_of(path.read_bytes()) if path.is_file() else None
+
+
+def sha256_of(data: bytes) -> str:
+    """The sha256 of `data`, as 64 lowercase hex digits."""
+    return hashlib.sha256(data).hexdigest()
+
+
+def marks_bytes(marks: Marks) -> bytes:
+    """The bytes `write_marks` writes for `marks`."""
+    return csv_bytes(marks.to_frame())
+
+
+def empty_marks_bytes() -> bytes:
+    """The bytes of a marks file with no marks: its header alone."""
+    return csv_bytes(pd.DataFrame(columns=COLUMNS))
 
 
 _UNCHECKED = object()
 
 
-def write_marks(marks: Marks, path: str | Path,
-                expected_fingerprint: str | None | object = _UNCHECKED) -> str:
-    """Write one clip's marks atomically and return the new file's fingerprint.
-
-    The header is always written. Given `expected_fingerprint` (None for no file), raises
-    StaleFileError when the file changed since it was read.
-    """
-    path = Path(path)
+def _write_held(marks: Marks, path: Path, expected_fingerprint: str | None | object) -> str:
+    """`write_marks` for a caller that holds the folder's lock."""
     if expected_fingerprint is not _UNCHECKED and fingerprint(path) != expected_fingerprint:
         raise StaleFileError(f"{path} changed since it was read; reload it before marking again")
-    atomic_csv(marks.to_frame(), path)
-    return fingerprint(path)
+    data = marks_bytes(marks)
+    atomic_bytes(data, path)
+    return sha256_of(data)
+
+
+def write_marks(marks: Marks, path: str | Path,
+                expected_fingerprint: str | None | object = _UNCHECKED) -> str:
+    """Write one clip's marks atomically and return the fingerprint of the bytes written.
+
+    The header is always written. Given `expected_fingerprint` (None for no file), raises
+    StaleFileError when the file changed since it was read. The check and the write hold the
+    folder's lock (`folder_lock`), so two writers cannot both pass the check.
+    """
+    path = Path(path)
+    with folder_lock(path.parent):
+        return _write_held(marks, path, expected_fingerprint)
 
 
 def commit_edit(marks: Marks, edit: Edit, path: str | Path,
                 expected_fingerprint: str | None) -> str:
-    """Apply one edit and write it, all or nothing; return the new fingerprint.
+    """Apply one edit and write it, all or nothing; return the fingerprint of the bytes written.
 
-    Raises StaleFileError or ValueError before any change, and undoes the edit in memory when the
-    write fails.
+    The check, the edit and the write hold the folder's lock (`folder_lock`). Raises
+    StaleFileError or ValueError before any change, and undoes the edit in memory when the write
+    fails.
     """
     path = Path(path)
-    if fingerprint(path) != expected_fingerprint:
-        raise StaleFileError(f"{path} changed since it was read; reload it before marking again")
-    apply_edit(marks, edit)
-    try:
-        return write_marks(marks, path)
-    except OSError:
-        apply_edit(marks, invert_edit(edit))
-        raise
+    with folder_lock(path.parent):
+        if fingerprint(path) != expected_fingerprint:
+            raise StaleFileError(f"{path} changed since it was read; reload it before marking "
+                                 "again")
+        apply_edit(marks, edit)
+        try:
+            return _write_held(marks, path, _UNCHECKED)
+        except OSError:
+            apply_edit(marks, invert_edit(edit))
+            raise
 
 
-def _read_csv(path: Path) -> pd.DataFrame:
+# A class may be named `null` or `nan`, so only the time and channel columns read blanks as missing.
+_NUMERIC_NA = {c: sorted(STR_NA_VALUES) for c in ("start_seconds", "stop_seconds", CHANNEL)}
+
+
+def _read_csv(source: Path | bytes, where: str | Path | None = None) -> pd.DataFrame:
+    where = source if where is None else where
+    buf = io.BytesIO(source) if isinstance(source, bytes) else source
     try:
-        return pd.read_csv(path, dtype={"name": str})
+        return pd.read_csv(buf, dtype={"name": str}, keep_default_na=False,
+                           na_values=_NUMERIC_NA)
     except pd.errors.EmptyDataError:
-        raise ValueError(f"{path} is empty, not even a header row. An annotation file always "
+        raise ValueError(f"{where} is empty, not even a header row. An annotation file always "
                          "carries its header, so this is an interrupted save or a truncated "
                          "transfer, not a clip judged empty.") from None
 
@@ -393,18 +439,25 @@ def read_marks(path: str | Path, fs: int, schema: LabelSchema, n_channels: int,
 
 
 def read_annotation(path: str | Path, schema: LabelSchema,
-                    n_channels: int | None = None) -> pd.DataFrame:
+                    n_channels: int | None = None, *, fs: int | None = None,
+                    n_samples: int | None = None, data: bytes | None = None) -> pd.DataFrame:
     """An annotation file for scoring, its names checked against `schema`.
 
     Also accepts files with no `channel` column, and drops placeholder rows (no start, no real
     channel), counting them in `.attrs["n_placeholder_rows"]`. Refused, naming the row: an empty
     file, a missing column, a negative, non-whole or (given `n_channels`) out-of-range channel, an
-    unknown name, a missing start, a missing or early stop, and a point with stop != start.
+    unknown name, a missing start, a missing or early stop, a point with stop != start, and an
+    interval with stop == start. Given
+    `fs`, a time off the sample grid or before the clip is refused; given `n_samples` too, a point
+    at or past `n_samples` and an interval ending past it. `data`, when given, is read in place of
+    the file's bytes, so a caller can check and hash the same bytes.
     """
     path = Path(path)
     if n_channels is not None:
         n_channels = _positive_int(n_channels, "n_channels")
-    ann = _read_csv(path)
+    if n_samples is not None and fs is None:
+        raise TypeError("read_annotation checks n_samples only together with fs")
+    ann = _read_csv(path if data is None else bytes(data), path)
     missing_cols = [c for c in ("start_seconds", "stop_seconds") if c not in ann.columns]
     if missing_cols:
         raise ValueError(f"{path}: no {missing_cols} column(s); a mark cannot be read without "
@@ -474,7 +527,39 @@ def read_annotation(path: str | Path, schema: LabelSchema,
         raise ValueError(f"{path}: row {r + 2} is a {ann.loc[r, 'name']} mark, a point class, but "
                          f"its stop ({ann.loc[r, 'stop_seconds']}) differs from its start "
                          f"({ann.loc[r, 'start_seconds']}), so which sample it marks is unclear")
+    bad = ann.index[~is_point & (stop == start)].tolist()
+    if bad:
+        r = bad[0]
+        raise ValueError(f"{path}: row {r + 2} is a {ann.loc[r, 'name']} mark, an interval class, "
+                         f"whose stop equals its start ({ann.loc[r, 'start_seconds']}), so it "
+                         "covers no time and cannot be scored")
+    if fs is not None:
+        _check_on_clip(ann, start, stop, is_point, path, _positive_int(fs, "fs"),
+                       None if n_samples is None else _positive_int(n_samples, "n_samples"))
     return ann
+
+
+def _check_on_clip(ann: pd.DataFrame, start: pd.Series, stop: pd.Series, is_point: pd.Series,
+                   path: Path, fs: int, n_samples: int | None) -> None:
+    """Refuse a row off the sample grid of `fs` or outside a clip of `n_samples` samples."""
+    for r in ann.index:
+        name = str(ann.at[r, "name"])
+        where = f"{path}: row {r + 2}"
+        try:
+            a = seconds_to_sample(start[r], fs, f"{name} mark" if is_point[r] else f"{name} edge")
+            b = seconds_to_sample(stop[r], fs, f"{name} edge") if not is_point[r] else a
+        except ValueError as exc:
+            raise ValueError(f"{where}: {exc}") from None
+        if a < 0:
+            raise ValueError(f"{where}: {name} at {start[r]} s lies before the clip's first sample")
+        if n_samples is None:
+            continue
+        if is_point[r] and a >= n_samples:
+            raise ValueError(f"{where}: {name} mark at {start[r]} s is outside the clip, which "
+                             f"ends at {n_samples / fs:g} s")
+        if not is_point[r] and b > n_samples:
+            raise ValueError(f"{where}: {name} interval {start[r]}-{stop[r]} s runs outside the "
+                             f"clip, which ends at {n_samples / fs:g} s")
 
 
 def marked_classes(path: str | Path, schema: LabelSchema) -> set[str]:

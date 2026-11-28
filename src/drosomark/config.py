@@ -114,6 +114,9 @@ def _validate_display(d: dict[str, Any]) -> None:
     if not (_whole(d["butter_n"]) and d["butter_n"] > 0):
         raise ValueError(f"display.butter_n must be a positive whole number, got {d['butter_n']!r}")
     _positive(d["pad_s"], "display.pad_s")
+    if not isinstance(d["interval_band_passed"], bool):
+        raise ValueError("display.interval_band_passed must be true or false, got "
+                         f"{d['interval_band_passed']!r}")
     ticks = d["axis_ticks_hz"]
     if ticks is not None and not (isinstance(ticks, list) and ticks
                                   and all(_number(t) and t > 0 for t in ticks)):
@@ -133,13 +136,29 @@ def _validate_display(d: dict[str, Any]) -> None:
 
 def _validate_app(raw: dict[str, Any]) -> None:
     d, m = raw["display"], raw["marking"]
-    for k in ("max_chart_cells", "chart_width_px", "view_height_px", "spectrogram_height_px",
+    for k in ("max_chart_cells", "view_height_px", "spectrogram_height_px",
               "survey_height_px", "context_strip_height_px"):
         if not (_whole(d[k]) and d[k] > 0):
             raise ValueError(f"display.{k} must be a positive whole number, got {d[k]!r}")
+    w = d["chart_width_px"]
+    if w is not None and not (_whole(w) and w > 0):
+        raise ValueError("display.chart_width_px must be null (the page's width) or a positive "
+                         f"whole number, got {w!r}")
+    readers = raw["readers"]
+    if not (isinstance(readers, list) and all(isinstance(r, str) and r.strip() for r in readers)):
+        raise ValueError(f"readers must be a list of module names, got {readers!r}")
     if not (_whole(m["marks_list_max"]) and m["marks_list_max"] > 0):
         raise ValueError("marking.marks_list_max must be a positive whole number, got "
                          f"{m['marks_list_max']!r}")
+    lr = m["clarity_line_ratio"]
+    if not (_number(lr) and 0 < lr <= 1):
+        raise ValueError(f"marking.clarity_line_ratio must lie in (0, 1], got {lr!r}")
+    tf = m["clarity_tail_frac"]
+    if not (_number(tf) and 0 < tf < 1):
+        raise ValueError(f"marking.clarity_tail_frac must lie in (0, 1), got {tf!r}")
+    if not (_whole(m["clarity_min_count"]) and m["clarity_min_count"] > 0):
+        raise ValueError("marking.clarity_min_count must be a positive whole number, got "
+                         f"{m['clarity_min_count']!r}")
     man = m["tool_manifest"]
     if man is not None and not (isinstance(man, str) and man.strip()):
         raise ValueError(f"marking.tool_manifest must be a file path or null, got {man!r}")
@@ -182,6 +201,10 @@ def _validate_views(raw: dict[str, Any]) -> None:
     f = sp["floor_below_median_db"]
     if not _number(f):
         raise ValueError(f"display.spectrogram.floor_below_median_db must be a number, got {f!r}")
+    if sp["colour_reference"] not in ("clip_median", "row_floor"):
+        raise ValueError("display.spectrogram.colour_reference must be clip_median or row_floor, "
+                         f"got {sp['colour_reference']!r}")
+    _percentile(sp["row_floor_percentile"], "display.spectrogram.row_floor_percentile")
 
 
 def _validate_review(r: dict[str, Any]) -> None:
@@ -200,6 +223,18 @@ def _validate_review(r: dict[str, Any]) -> None:
     if not lo_cut < hi_cut:
         raise ValueError(f"review.crest_interval_max ({lo_cut:g}) must be below "
                          f"review.crest_point_min ({hi_cut:g})")
+    _positive(r["crest_floor_mult"], "review.crest_floor_mult")
+    for k in ("crest_min_s", "crest_null_s", "dropout_min_s"):
+        _positive(r[k], f"review.{k}")
+    if not (_number(r["crest_edge_trim_s"]) and r["crest_edge_trim_s"] >= 0):
+        raise ValueError("review.crest_edge_trim_s must be a number >= 0, got "
+                         f"{r['crest_edge_trim_s']!r}")
+    q = r["crest_null_quantile"]
+    if not (_number(q) and 0 < q < 1):
+        raise ValueError(f"review.crest_null_quantile must lie in (0, 1), got {q!r}")
+    m = r["click_max_samples"]
+    if not (_whole(m) and m >= 2):
+        raise ValueError(f"review.click_max_samples must be a whole number >= 2, got {m!r}")
     env = r["envelope"]
     _band(env["point_band_hz"], "review.envelope.point_band_hz")
     _band(env["interval_band_hz"], "review.envelope.interval_band_hz")
@@ -316,6 +351,8 @@ def _validate_audit(a: dict[str, Any]) -> None:
         raise ValueError(f"audit.seed and audit.review_seed are both {a['seed']}, so the "
                          "spot-check would show each clip under the key the review pile shows "
                          "and in the same order. Give them different values.")
+    if not isinstance(a["draw_seed"], bool):
+        raise ValueError(f"audit.draw_seed must be true or false, got {a['draw_seed']!r}")
     if not (_whole(a["max_slips"]) and a["max_slips"] >= 0):
         raise ValueError(f"audit.max_slips must be a whole number >= 0, got {a['max_slips']!r}")
     if not (isinstance(a["blind_columns"], list)
@@ -369,7 +406,22 @@ def _validate_training(raw: dict[str, Any], schema_names: tuple[str, ...]) -> No
                          "values come from that column")
 
 
+def _validate_score(sc: dict[str, Any]) -> None:
+    _positive(sc["point_tol_ms"], "score.point_tol_ms")
+    iou = sc["bout_min_iou"]
+    if not (_number(iou) and 0 < iou <= 1):
+        raise ValueError(f"score.bout_min_iou must lie in (0, 1], got {iou!r}")
+    if not (_whole(sc["boot_n"]) and sc["boot_n"] >= 1):
+        raise ValueError(f"score.boot_n must be a whole number >= 1, got {sc['boot_n']!r}")
+    if not _whole(sc["boot_seed"]) or sc["boot_seed"] < 0:
+        raise ValueError(f"score.boot_seed must be a whole number >= 0, got {sc['boot_seed']!r}")
+    conf = sc["boot_conf"]
+    if not (_number(conf) and 0 < conf < 1):
+        raise ValueError(f"score.boot_conf must lie in (0, 1), got {conf!r}")
+
+
 def _validate(raw: dict[str, Any]) -> None:
+    _validate_score(raw["score"])
     ch = raw["channels"]
     n = ch["count"]
     if n is not None and not (_whole(n) and n >= 1):
@@ -391,6 +443,11 @@ def _validate(raw: dict[str, Any]) -> None:
     _validate_spans(raw)
     _validate_assignment(raw["assignment"])
     _validate_audit(raw["audit"])
+    keep = raw["export"]["keep_columns"]
+    if keep is not None and not (isinstance(keep, list)
+                                 and all(isinstance(c, str) and c for c in keep)):
+        raise ValueError(f"export.keep_columns must be a list of column names or null, got "
+                         f"{keep!r}")
     note = raw["review"]["note_column"]
     if note is not None and note in raw["audit"]["blind_columns"]:
         raise ValueError(f"review.note_column {note!r} is one of audit.blind_columns, so it would "

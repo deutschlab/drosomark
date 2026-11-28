@@ -18,7 +18,9 @@ def flat(rep):
 
 
 # Replicates computed independently for these inputs and generator seeds. They pin the resampling,
-# so any change in which clusters are drawn fails here.
+# so any change in which clusters are drawn fails here. They also pin NumPy's Generator stream
+# (PCG64 and `Generator.choice`): a NumPy release that changes either fails here without any
+# change in this package.
 REFERENCE_IDS = np.array(["a", "a", "b", "c", "c", "c"])
 REFERENCE_REPS_SEED_42 = [
     [[0, 1], [3, 4, 5], [2]],

@@ -106,6 +106,10 @@ def test_an_unknown_class_names_the_ones_that_exist():
     ("audit: {seed: true}\n", "audit.seed must be a whole number"),
     ("marking: {duplicate_warn_ms: 0}\n", "duplicate_warn_ms must be a positive"),
     ("marking: {duplicate_warn_ms: -5}\n", "duplicate_warn_ms must be a positive"),
+    ("marking: {clarity_tail_frac: 0}\n", "clarity_tail_frac must lie in"),
+    ("marking: {clarity_tail_frac: 1.0}\n", "clarity_tail_frac must lie in"),
+    ("marking: {clarity_min_count: 0}\n", "clarity_min_count must be a positive"),
+    ("marking: {clarity_min_count: 2.5}\n", "clarity_min_count must be a positive"),
     ("assignment: {rule: 'prefix:3', coverage_annotator: 'a 1'}\n", "coverage_annotator"),
     ("assignment: {coverage_annotator: 'a/1'}\n", "coverage_annotator.*path separator"),
     ("assignment: {annotators: [a1, a1]}\n", "unique"),
@@ -208,7 +212,8 @@ def test_every_bundled_settings_file_loads_with_the_strict_loader(tmp_path):
     from drosomark import cli
 
     repo = Path(__file__).resolve().parents[1]
-    found = sorted(repo.glob("examples/*/config.yaml")) + sorted(repo.glob("configs/*.yaml"))
+    found = (sorted(repo.glob("src/drosomark/examples/*/config.yaml"))
+             + sorted(repo.glob("configs/*.yaml")))
     assert len(found) >= 3
     for f in found:
         load_config(f)

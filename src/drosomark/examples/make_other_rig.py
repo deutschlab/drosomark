@@ -1,6 +1,6 @@
 """Write a tiny synthetic practice set for a rig unlike the default one.
 
-    python examples/make_other_rig.py [folder]      # default: examples/other_rig
+    python src/drosomark/examples/make_other_rig.py [folder]   # default: beside this script
 
 One channel at 44.1 kHz, mains at 60 Hz, and two label classes of its own: `click`, a point
 class (short 4 kHz transients, key L), and `trill`, an interval class (a 2 kHz tone, key T).
@@ -82,8 +82,9 @@ audit:
   tolerance: 0.5
   min_audited: 1
 """
-MARKER = ("This folder is a practice set for a one-channel, 44.1 kHz rig. Mark or review it, "
-          "then compare your marks with answers.csv. Nothing here is sent back.\n")
+MARKER = ("This folder is a practice set for a one-channel, 44.1 kHz rig. Its classes, click and "
+          "trill, are made-up test signals, not fly song. Mark or review it, then compare your "
+          "marks with answers.csv. Nothing here is sent back.\n")
 COLUMNS = ["name", "start_seconds", "stop_seconds", "channel"]
 
 

@@ -10,9 +10,9 @@ dist/
 ._*
 *.tmp
 *.csv.lock
-examples/practice/annotations/
-examples/practice/returns/
-examples/review_demo/review/
-examples/other_rig/annotations/
-examples/other_rig/review/
-examples/other_rig/returns/
+# What the apps write when an example is opened in place.
+src/drosomark/examples/*/annotations/
+src/drosomark/examples/*/review/
+src/drosomark/examples/*/returns/
+# Example copies made in the source folder, as the README's commands do.
+/my_*/

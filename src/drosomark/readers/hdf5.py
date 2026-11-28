@@ -1,4 +1,5 @@
-"""HDF5 clips, through `h5py` (an optional dependency: `pip install "drosomark[hdf5]"`).
+"""HDF5 clips, through `h5py`, an optional dependency: run
+`python -m pip install ".[app,hdf5]"` in the drosomark folder.
 
 The samples are the dataset named `dataset`, shaped `(samples, channels)`. The sample rate is
 `fs` when the reader is given one; otherwise `rate_key` is looked up as an attribute of the
@@ -18,8 +19,8 @@ def _h5py():
     try:
         import h5py
     except ImportError:
-        raise ImportError('reading .h5/.hdf5 clips needs h5py: pip install "drosomark[hdf5]"'
-                          ) from None
+        raise ImportError('reading .h5/.hdf5 clips needs h5py: python -m pip install '
+                          '".[app,hdf5]" in the drosomark folder') from None
     return h5py
 
 

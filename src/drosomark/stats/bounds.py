@@ -1,12 +1,20 @@
 """Exact one-sided bounds on an audited error rate, and the checkpoints a spot-check reads them at.
 
 A group is judged only at fixed checkpoints: with at most k wrong among its first n_k checked
-clips it is clean at checkpoint k, otherwise it goes on to the next. `checkpoints` places them so
-that the whole rule calls a group clean with probability at most 1 - conf when its true error
-rate equals the tolerance (`false_clean_probability` computes that probability exactly), and so
-that each checkpoint's exact (Clopper-Pearson) bound is below the tolerance. Requiring every
-group to pass needs no correction for their number; calling one group clean alone is one of G
-tests. A spot-check repeated in rounds spends the error across them (`round_alpha`).
+clips it is clean at checkpoint k, otherwise it goes on to the next. The guarantee is about the
+design, not a model of the clips: the clips checked are the start of a seeded uniform shuffle of
+a fixed set of N clips. If at least `tol` of those N clips are wrong, the rule calls the group
+clean with probability at most alpha over the shuffle. `false_clean_probability` computes that
+chance for independent draws at rate `tol`; drawing without replacement from N clips lowers it,
+so the binomial value bounds it for every N, and a census of all N is exact
+(`finite_clean_probability` gives the exact chance for one N). `checkpoints` places
+the checkpoints for a chosen alpha, each also at least the size at which its exact
+(Clopper-Pearson) bound falls below `tol`.
+
+Requiring every group to pass needs no correction for their number; calling one group clean
+alone is one of G tests. Each stratum is its own test, so S strata may spend up to S times the
+error between them. A spot-check repeated in rounds spends the error across them
+(`round_alpha`).
 """
 from __future__ import annotations
 
@@ -14,13 +22,14 @@ import functools
 import operator
 
 import numpy as np
-from scipy.stats import beta, binom
+from scipy.stats import beta, binom, hypergeom
 
 __all__ = [
     "audit_ladder",
     "checkpoints",
     "clopper_pearson_upper",
     "false_clean_probability",
+    "finite_clean_probability",
     "round_alpha",
 ]
 
@@ -83,7 +92,8 @@ def audit_ladder(
 
 def false_clean_probability(rungs: list[int], p: float) -> float:
     """The exact chance that the checkpoint rule calls a group clean when each checked clip is
-    wrong with probability `p`, independently.
+    wrong with probability `p`, independently. For a shuffled set of clips of which at least `p`
+    are wrong, it bounds the chance the rule calls the set clean.
 
     `rungs[k]` is the audit size of checkpoint k, which allows k wrong clips. The rule stops at
     the first checkpoint it passes. Computed by binomial recursion over the checkpoints; a count
@@ -107,6 +117,41 @@ def false_clean_probability(rungs: list[int], p: float) -> float:
     return total
 
 
+def finite_clean_probability(rungs: list[int], n_clips: int, n_wrong: int,
+                             census_tol: float | None = None) -> float:
+    """The exact chance that the checkpoint rule calls a group of `n_clips` clips, `n_wrong` of
+    them wrong, clean when its order is a uniform shuffle: drawn without replacement.
+
+    Checkpoints past `n_clips` are never reached. With `census_tol`, a group not clean at a
+    checkpoint is checked in full, and the census calls it clean when `n_wrong / n_clips` is
+    below `census_tol`. `false_clean_probability` is the limit for a large group; for a group
+    smaller than the last checkpoint the two differ.
+    """
+    if not rungs or any(b <= a for a, b in zip(rungs, rungs[1:], strict=False)) or rungs[0] < 1:
+        raise ValueError(f"checkpoints must be rising whole numbers from 1, got {rungs}")
+    n_clips, n_wrong = operator.index(n_clips), operator.index(n_wrong)
+    if n_clips < 1 or not 0 <= n_wrong <= n_clips:
+        raise ValueError(f"need 0 <= n_wrong <= n_clips and n_clips >= 1; got n_wrong={n_wrong}, "
+                         f"n_clips={n_clips}")
+    top = len(rungs)
+    dist = np.zeros(top)
+    dist[0] = 1.0          # chance of each wrong count so far, among paths not yet clean
+    total, prev = 0.0, 0
+    for k, n in enumerate(rungs):
+        if n > n_clips:
+            break
+        nxt = np.zeros(top)
+        for w in np.flatnonzero(dist):
+            j = np.arange(top - w)
+            nxt[w:] += dist[w] * hypergeom.pmf(j, n_clips - prev, n_wrong - w, n - prev)
+        dist, prev = nxt, n
+        total += float(dist[:k + 1].sum())
+        dist[:k + 1] = 0.0
+    if census_tol is not None and n_wrong / n_clips < float(census_tol):
+        return 1.0
+    return total
+
+
 def round_alpha(conf: float, round_no: int) -> float:
     """The false-clean chance round `round_no` may spend: (1 - conf) / 2**round_no. Round 1 gets
     half of 1 - conf and each later round half of the one before, so all rounds together stay
@@ -126,7 +171,8 @@ def checkpoints(tol: float, conf: float, max_slips: int = 2, min_first: int = 1,
     rule has called such a group clean with probability at most (k + 1) / (max_slips + 1) of
     1 - conf. Each checkpoint is also at least the `audit_ladder` size for its count, so its
     exact bound is below `tol`, and the first is at least `min_first`. A higher true rate is
-    called clean less often, so 1 - conf bounds every rate at or above `tol`.
+    called clean less often, so 1 - conf bounds every rate at or above `tol`. Refused: `min_first`
+    below 1, and settings no checkpoint up to `max_n` can meet.
     """
     return list(_checkpoints(float(tol), float(conf), operator.index(max_slips),
                              operator.index(min_first), operator.index(max_n)))
@@ -149,10 +195,10 @@ def _checkpoints(tol: float, conf: float, max_slips: int, min_first: int,
         if false_clean_probability(rungs + [lo], tol) > budget:
             hi = lo
             while false_clean_probability(rungs + [hi], tol) > budget:
-                lo, hi = hi + 1, hi * 2
-                if hi > max_n:
+                if hi >= max_n:
                     raise ValueError(f"no checkpoint up to {max_n} keeps the false-clean chance "
                                      f"at {tol} below {alpha:g}")
+                lo, hi = hi + 1, min(hi * 2, max_n)
             while lo < hi:
                 mid = (lo + hi) // 2
                 if false_clean_probability(rungs + [mid], tol) > budget:

@@ -82,6 +82,8 @@ class Display:
 
     `point_band_hz`, `padlen` and `settling_s` are None when no point class and no band-passed
     survey uses the band-pass; `point` and `interval` are None when no class of that kind exists.
+    `colour_reference` is `clip_median` or `row_floor` (see `display.spectrogram` in the
+    settings), and `row_floor_percentile` the row floor's percentile.
     `view_max_raw` is `view_max_raw_samples` raised to the widest point class's marking span, so a
     point mark is always placed on raw samples. `audio_rate` is `fs`, or `audio_max_rate_hz` when
     `fs` is above it.
@@ -96,6 +98,8 @@ class Display:
     interval: SpectrogramSettings | None
     colour_span_db: float
     floor_below_median_db: float
+    colour_reference: str
+    row_floor_percentile: float
     view_y_percentile: float
     view_max_raw: int
     spans_samples: tuple[int, ...]
@@ -122,9 +126,12 @@ class ReviewSettings:
     """The review display settings for clips sampled at `fs`.
 
     `envelope_point_band_hz` and `envelope_interval_band_hz` are the bands of the two band-energy
-    envelopes, each None when no class of that kind exists. `crest_context_s` is the window
-    `crest_factor` is read over, and the two crest cuts bound the readings shown as transient
-    and as sustained.
+    envelopes, each None when no class of that kind exists. The crest factor is read over an
+    interval mark's span less `crest_edge_trim_s` at each end, at least `crest_min_s`, or over
+    `crest_context_s` centred on the view; `crest_reading` says how the cuts and
+    `crest_null_quantile` are used. A value held for `dropout_min_len` samples is a dropout.
+    `envelope_smooth_len` is odd, so the moving average stays centred. `envelope_settling_len` is
+    the slower envelope band-pass's settling time in samples, 0 with neither band.
     """
 
     fs: int
@@ -135,10 +142,18 @@ class ReviewSettings:
     crest_context_s: float
     crest_point_min: float
     crest_interval_max: float
+    crest_floor_mult: float
+    crest_min_s: float
+    crest_edge_trim_s: float
+    crest_null_quantile: float
+    crest_null_s: float
+    dropout_min_len: int
+    prominence_floor_percentile: float
     envelope_point_band_hz: tuple[float, float] | None
     envelope_interval_band_hz: tuple[float, float] | None
     envelope_butter_n: int
     envelope_smooth_len: int
+    envelope_settling_len: int
 
 
 def filter_settling_s(band_hz: tuple[float, float], order: int, fs: int) -> float:
@@ -222,7 +237,7 @@ def _band_pass(cfg: Config, fs: int) -> tuple[tuple[float, float], int, float]:
     if padlen < settling * fs:
         raise ValueError(f"display.pad_s is {d['pad_s']} s, shorter than the {settling:.3f} s the "
                          f"{lo:g}-{hi:g} Hz band-pass (order {order}) takes to settle, so each "
-                         "clip's ends would show the filter's start-up. Raise pad_s.")
+                         "clip's ends would show more of the filter's start-up. Raise pad_s.")
     return (lo, hi), padlen, settling
 
 
@@ -245,6 +260,8 @@ def resolve_display(cfg: Config, fs: object) -> Display:
         interval=_panel(cfg, "interval", fs) if intervals else None,
         colour_span_db=float(d["spectrogram"]["colour_span_db"]),
         floor_below_median_db=float(d["spectrogram"]["floor_below_median_db"]),
+        colour_reference=str(d["spectrogram"]["colour_reference"]),
+        row_floor_percentile=float(d["spectrogram"]["row_floor_percentile"]),
         view_y_percentile=float(m["view_y_percentile"]),
         view_max_raw=max([int(m["view_max_raw_samples"]),
                           *(round(c.span_s * fs) for c in points)]),
@@ -281,14 +298,21 @@ def resolve_review(cfg: Config, fs: object) -> ReviewSettings:
         return lo, hi
 
     panel = tuple(float(v) for v in r["interval_panel_hz"]) if has_intervals else None
+    p_band = band(env["point_band_hz"], "review.envelope.point_band_hz", has_points)
+    i_band = band(env["interval_band_hz"], "review.envelope.interval_band_hz", has_intervals)
+    settle = max([0.0, *(filter_settling_s(b, int(env["butter_n"]), fs)
+                         for b in (p_band, i_band) if b is not None)])
     return ReviewSettings(
         fs=fs, min_decision_gap_s=float(r["min_decision_gap_s"]), spectrogram_ceiling_hz=ceiling,
         interval_panel_hz=panel, interval_panel_span_db=float(r["interval_panel_span_db"]),
         crest_context_s=float(r["crest_context_s"]), crest_point_min=float(r["crest_point_min"]),
         crest_interval_max=float(r["crest_interval_max"]),
-        envelope_point_band_hz=band(env["point_band_hz"], "review.envelope.point_band_hz",
-                                    has_points),
-        envelope_interval_band_hz=band(env["interval_band_hz"],
-                                       "review.envelope.interval_band_hz", has_intervals),
+        crest_floor_mult=float(r["crest_floor_mult"]), crest_min_s=float(r["crest_min_s"]),
+        crest_edge_trim_s=float(r["crest_edge_trim_s"]),
+        crest_null_quantile=float(r["crest_null_quantile"]), crest_null_s=float(r["crest_null_s"]),
+        dropout_min_len=max(2, _samples(r["dropout_min_s"], fs, "review.dropout_min_s")),
+        prominence_floor_percentile=float(r["prominence_floor_percentile"]),
+        envelope_point_band_hz=p_band, envelope_interval_band_hz=i_band,
         envelope_butter_n=int(env["butter_n"]),
-        envelope_smooth_len=_samples(env["smooth_s"], fs, "review.envelope.smooth_s"))
+        envelope_smooth_len=_samples(env["smooth_s"], fs, "review.envelope.smooth_s") | 1,
+        envelope_settling_len=math.ceil(settle * fs))

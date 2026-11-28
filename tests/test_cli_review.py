@@ -1,6 +1,7 @@
 """The `review` and `audit-report` commands, and the review launchers."""
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -85,7 +86,7 @@ def test_review_without_streamlit_says_how_to_install_it(capsys, tmp_path, launc
     monkeypatch.setattr(cli.importlib.util, "find_spec",
                         lambda name, *a: None if name == "altair" else real(name, *a))
     code, _, err = run(capsys, "review", "--dir", make_project(tmp_path), "--reviewer", "r1")
-    assert code == 1 and 'pip install "drosomark[app]"' in err and launched[0] == []
+    assert code == 1 and cli.APP_EXTRA in err and launched[0] == []
 
 
 def test_the_review_path_is_the_packaged_module():
@@ -118,8 +119,10 @@ def test_audit_report_prints_counts_bounds_and_whether_each_group_is_short(capsy
     assert code == 0
     assert "2 candidate(s), 2 with a live decision, 1 with a live spot-check verdict" in out
     assert "Accepted clips, round 1: 1 clip(s), 1 checked, 0 skipped." in out
-    assert "All groups together: 1 of 1 counted as wrong; one-sided 99.5% " \
-           "upper bound 100.0%" in out
+    assert "All groups together, sample only: 1 of 1 counted as wrong; one-sided 99.5% " \
+           "Clopper-Pearson figure over the pooled sample 100.0%" in out
+    pooled = next(line for line in out.splitlines() if line.startswith("All groups together"))
+    assert "upper bound" not in pooled and "not a bound" in pooled
     assert "group 1: all 1 checked, 1 wrong (100.0%), the exact share of these clips with no " \
            "bound" in out
     assert "GENOTYPE_HIDDEN" not in out, "a blind group is not named by default"
@@ -130,7 +133,9 @@ def test_audit_report_prints_counts_bounds_and_whether_each_group_is_short(capsy
     assert "Checkpoints of round 1: a group is clean with none wrong among its first 125" in out
     assert ("this rule calls the group clean with probability at most 0.498%, within the 0.5% "
             "round 1 may spend") in out
-    assert "so all rounds together stay within 1%, each round judged by its own settings." in out
+    assert "so while audit.conf is unchanged all rounds together stay within 1%." in out
+    assert "The rounds of this stratum so far may spend 0.5% in all: round 1 0.5% at tolerance " \
+        "5.0%." in out
 
 
 def test_audit_report_names_every_group_when_asked(capsys, tmp_path):
@@ -183,8 +188,11 @@ def test_export_writes_the_clips_that_train_and_a_manifest(capsys, tmp_path):
     code, out, err = run(capsys, "export", "--dir", root, "--out", out_dir)
     assert code == 0 and not err
     assert "exported 2 clip(s) that train" in out
+    assert "manifest.csv lists all 2 candidate(s), with a trains column." in out
+    assert "Training gates: none." in out
     assert sorted(p.name for p in out_dir.iterdir()) == sorted(
-        [f"{KEY_PULSE}_annotations.csv", f"{KEY_EMPTY}_annotations.csv", "manifest.csv"])
+        [f"{KEY_PULSE}_annotations.csv", f"{KEY_EMPTY}_annotations.csv", "manifest.csv",
+         "export.json"])
 
 
 def test_export_refuses_a_folder_that_is_not_empty_and_writes_nothing(capsys, tmp_path):
@@ -235,5 +243,6 @@ def test_the_review_launchers_start_the_review_command(ext):
     text = (REPO / "scripts" / f"launch_review.{ext}").read_text(encoding="utf-8")
     assert "-m drosomark review --dir" in text and "--reviewer" in text
     assert "REVIEWER.txt" in text and "mark --dir" not in text
-    if ext != "bat":
+    if ext != "bat" and os.name != "nt":
+        # Windows sets execute bits only by file type, so the check holds elsewhere.
         assert (REPO / "scripts" / f"launch_review.{ext}").stat().st_mode & 0o111

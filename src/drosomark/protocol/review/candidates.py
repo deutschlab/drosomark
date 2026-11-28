@@ -8,11 +8,14 @@ stratum per value) and `review.note_column` (shown under the clip header). Colum
 
 A detector writes `proposals/<clip_key>_proposals.csv` per clip, with columns
 `name,start_seconds,stop_seconds[,channel]`, header only when it proposes nothing. A point's stop
-is its start or blank. Times are rounded to the nearest sample.
+is its start or blank. Times are rounded to the nearest sample. An optional
+`proposals/detector.json` records the detector: an object with `name` and `version`, and
+optionally `parameters_sha256` and `timing` (what a proposed time marks, such as `peak`).
 """
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -28,6 +31,9 @@ from drosomark.schema import LabelSchema
 CANDIDATES_FILE = "candidates.csv"
 PROPOSALS_DIR = "proposals"
 PROPOSALS_SUFFIX = "_proposals.csv"
+DETECTOR_FILE = "detector.json"
+DETECTOR_REQUIRED = ("name", "version")
+DETECTOR_OPTIONAL = ("parameters_sha256", "timing")
 CHANNEL_COLUMN = "channel"
 PROPOSAL_COLUMNS = ("name", "start_seconds", "stop_seconds")
 # Bytes of a blinded on-screen key: 6 hex characters.
@@ -175,17 +181,38 @@ def keys_matching(typed: str, clip_keys: Iterable[str], seeds: Sequence[int]) ->
     return sorted({k for k in clip_keys for s in seeds if screen_key(k, s) == want})
 
 
-def _rank(key: str, seed: int) -> int:
+def seeded_rank(key: str, seed: int) -> int:
+    """A clip's place under `seed`: a 64-bit hash of the seed and the clip key."""
     return int.from_bytes(hashlib.blake2b(f"{seed}:{key}".encode(), digest_size=8).digest(), "big")
 
 
 def seeded_order(clip_keys: Iterable[str], seed: int) -> list[str]:
     """One seeded permutation, keyed on the clip key, so a clip keeps its place relative to the
     others when clips are added or removed, and any prefix is a random sample of the whole."""
-    return sorted(clip_keys, key=lambda k: (_rank(k, seed), k))
+    return sorted(clip_keys, key=lambda k: (seeded_rank(k, seed), k))
 
 
 # ------------------------------------------------------------------------------ proposals
+
+def read_detector(root: str | Path) -> dict[str, object] | None:
+    """The detector record in `proposals/detector.json`, or None when there is none. Refused: a
+    file that is not a JSON object, and a required field (`name`, `version`) or a named optional
+    one that is not a non-empty string."""
+    path = Path(root) / PROPOSALS_DIR / DETECTOR_FILE
+    if not path.is_file():
+        return None
+    try:
+        out = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise ValueError(f"{path} is not valid JSON: {exc}") from None
+    if not isinstance(out, dict):
+        raise ValueError(f"{path} must hold one JSON object, with at least "
+                         f"{list(DETECTOR_REQUIRED)}")
+    for k in (*DETECTOR_REQUIRED, *(k for k in DETECTOR_OPTIONAL if k in out)):
+        if not (isinstance(out.get(k), str) and out[k].strip()):
+            raise ValueError(f"{path}: `{k}` must be a non-empty string, got {out.get(k)!r}")
+    return out
+
 
 def proposals_path(root: str | Path, clip_key: str) -> Path:
     return Path(root) / PROPOSALS_DIR / f"{check_clip_key(clip_key)}{PROPOSALS_SUFFIX}"

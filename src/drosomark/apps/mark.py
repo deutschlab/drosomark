@@ -39,6 +39,7 @@ import yaml
 
 from drosomark.apps import _ui
 from drosomark.apps._ui import ClipRef, flash, set_state, state
+from drosomark.apps.keys import ALT_NOTE, MARK_KEYS, hotkey_problem
 from drosomark.cli import (
     ANNOTATIONS_DIR,
     ANSWERS_FILE,
@@ -54,24 +55,29 @@ from drosomark.config import Config, load_config
 from drosomark.display import (
     Display,
     clarity,
+    clarity_null,
     context_bounds,
     coverage,
+    filter_settling_s,
     frequency_edges,
+    own_clarity_null,
     resolve_display,
     spectrogram_cells,
     step_centre,
     trace_frame,
     window_bounds,
 )
-from drosomark.display.view import click_columns
 from drosomark.protocol import marks as mk
 from drosomark.protocol.convention import ConventionError, ConventionStamp, stamp_from_config
 from drosomark.protocol.ledger import (
+    CHANGED,
     CLASS_SEPARATOR,
     REVIEW_LEDGER,
+    UNVERIFIED,
     SignOffRefused,
     read_ledger_from_config,
     sign_off_from_config,
+    signed_state,
 )
 from drosomark.protocol.names import check_annotator_id
 from drosomark.protocol.provenance import (
@@ -87,8 +93,9 @@ from drosomark.protocol.provenance import (
     tool_hashes,
 )
 from drosomark.protocol.queue import QUEUE_FILE, assigned_from_config
-from drosomark.protocol.returns import package_return
-from drosomark.readers import registered_extensions
+from drosomark.protocol.returns import new_pack_stamp, package_return
+from drosomark.protocol.review.ledger import DECISIONS_FILE, REVIEW_DIR
+from drosomark.readers import import_readers, registered_extensions
 from drosomark.schema import LabelClass, LabelSchema
 
 SCRIPT = Path(__file__).resolve()
@@ -97,27 +104,7 @@ APP_LIBRARIES = ("streamlit", "altair")
 MOVE = ":move"          # the mode that only moves the view; no class name can hold a colon
 URL_MOVE = "move"       # Move view in the address bar
 
-# Every key the app binds besides the class hotkeys and the channel digits. The buttons take their
-# shortcut from here and the help panel lists this table, so the two cannot disagree.
-KEYS: dict[str, tuple[str, str]] = {
-    "step_back": ("Left", "step one view back"),
-    "step_fwd": ("Right", "step one view forward"),
-    "jump_back": ("B", "page the strip back"),
-    "jump_fwd": ("F", "page the strip forward"),
-    "mode_move": ("N", "Move view: a click moves the view and marks nothing"),
-    "prev_mark": ("J", "go to the previous mark of the class being marked (any class in Move "
-                       "view)"),
-    "next_mark": ("K", "go to the next mark of the class being marked (any class in Move view)"),
-    "undo": ("U", "undo the last change on this clip"),
-    "cancel": ("X", "cancel a started interval"),
-    "wider": ("Up", "wider view (Move view only)"),
-    "narrower": ("Down", "narrower view (Move view only)"),
-    "prev_clip": ("PageUp", "previous clip"),
-    "next_clip": ("PageDown", "next clip"),
-    "next_unsigned": ("End", "next clip not signed off"),
-}
-# Streamlit keeps C (clear cache) and R (rerun) for itself.
-STREAMLIT_KEYS = {"C": "clearing the cache", "R": "rerunning the page"}
+KEYS = MARK_KEYS
 DIGIT_CHANNELS = 10
 # Buttons per toolbar row, and the longest label, so every label reads in full on a 1150 px
 # window with the sidebar open.
@@ -200,14 +187,10 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 
 def check_hotkeys(schema: LabelSchema) -> None:
-    """Refuse a class hotkey that the app or Streamlit already uses."""
-    taken = {k: what for k, what in KEYS.values() if len(k) == 1} | STREAMLIT_KEYS
-    for c in schema.classes:
-        k = c.hotkey.upper()
-        if k in taken:
-            raise LaunchRefused(f"class {c.name!r} uses hotkey {k}, which is kept for "
-                                f"{taken[k]}. Choose another letter for it under `classes` in "
-                                "the settings.")
+    """Refuse a class hotkey that this app or Streamlit already uses."""
+    problem = hotkey_problem(schema, ("marking",))
+    if problem is not None:
+        raise LaunchRefused(problem)
 
 
 def find_clips(root: Path) -> dict[str, Path]:
@@ -215,8 +198,8 @@ def find_clips(root: Path) -> dict[str, Path]:
     try:
         out = clip_files(root)
     except Refused as exc:
-        raise LaunchRefused(f"{exc} Check --dir: it is the folder that holds {CLIPS_DIR}/ and "
-                            f"{QUEUE_FILE}.") from None
+        raise LaunchRefused(f"{_ui.sentence(exc)} Check --dir: it is the folder that holds "
+                            f"{CLIPS_DIR}/ and {QUEUE_FILE}.") from None
     if not out:
         raise LaunchRefused(f"{root / CLIPS_DIR} holds no clip file. Clips are files ending in "
                             f"{', '.join(registered_extensions())}.")
@@ -240,8 +223,8 @@ def _check_ledger(cfg: Config, ledger: Path, annotator: str, keys: list[str],
         led = read_ledger_from_config(cfg, ledger)
     except (ValueError, OSError) as exc:
         raise LaunchRefused(f"the sign-off record {ledger} cannot be read, so no clip can be "
-                            f"signed off: {exc} Do not delete it; ask whoever runs the "
-                            "project.") from None
+                            f"signed off: {_ui.sentence(exc)} Do not delete it; ask whoever runs "
+                            "the project.") from None
     if led is None or not len(led):
         return
     mine = led[led["annotator"] == annotator]
@@ -264,6 +247,10 @@ def launch(argv: list[str] | None) -> Setup:
     if not root.is_dir():
         raise LaunchRefused(f"there is no folder {root}. Check --dir: it is the folder that "
                             f"holds {CLIPS_DIR}/ and {QUEUE_FILE}.")
+    if (root / REVIEW_DIR / DECISIONS_FILE).is_file():
+        raise LaunchRefused(f"{root} is a review project: it holds {REVIEW_DIR}/{DECISIONS_FILE}. "
+                            "A marking project is a separate folder, so hand marks and reviewed "
+                            "proposals never share a folder. Start one with `drosomark init`.")
     source = config_path(None if args.config is None else str(args.config), root)
     try:
         cfg = load_config(source)
@@ -271,11 +258,15 @@ def launch(argv: list[str] | None) -> Setup:
         where = source if source is not None else "the packaged defaults"
         raise LaunchRefused(f"the settings in {where} cannot be used: {exc}") from None
     check_hotkeys(cfg.schema)
+    try:
+        import_readers(cfg["readers"], None if cfg.source is None else cfg.source.parent)
+    except ValueError as exc:
+        raise LaunchRefused(str(exc)) from None
     clip_paths = find_clips(root)
     try:
         annotator = check_annotator_id(args.annotator)
     except ValueError as exc:
-        raise LaunchRefused(f"{exc} Check --annotator.") from None
+        raise LaunchRefused(f"{_ui.sentence(exc)} Check --annotator.") from None
     roster = cfg["assignment"]["annotators"]
     if not roster:
         raise LaunchRefused("the settings list no annotators, so no sign-off can be recorded. "
@@ -422,7 +413,8 @@ def _marks(setup: Setup, c: Clip) -> tuple[mk.Marks, bool]:
             m = mk.read_marks(path, c.fs, setup.schema, c.n_ch, n_samples=c.n)
         except (ValueError, OSError) as exc:
             st.error(f"This clip's marks file cannot be opened safely, so nothing was changed: "
-                     f"{exc} Report the clip key rather than editing the file by hand.")
+                     f"{_ui.sentence(exc)} Report the clip key rather than editing the file by "
+                     "hand.")
             st.stop()
         store[c.key] = m
         state("fingerprint", {})[c.key] = fp
@@ -459,7 +451,8 @@ UNLOCK_HINT = "Tick 'allow changes to this signed-off clip' first."
 def lock_reason(setup: Setup, clip_key: str) -> str | None:
     """Why no change may be made to this clip now, or None. Read from the sign-off record at the
     moment of the change, so a sign-off made in another tab locks the very next change. A clip
-    this annotator signed off is locked until unlocked; an unreadable record locks every clip."""
+    this annotator signed off is locked until unlocked, unless its file changed since the sign-off
+    (it then waits for a new sign-off); an unreadable record locks every clip."""
     try:
         led = read_ledger_from_config(setup.cfg, setup.ledger)
     except (ValueError, OSError):
@@ -467,9 +460,20 @@ def lock_reason(setup: Setup, clip_key: str) -> str | None:
                 "hand; ask whoever runs the project.")
     if st.session_state.get(f"unlock_{clip_key}") or led is None or not len(led):
         return None
-    if ((led["clip_key"] == clip_key) & (led["annotator"] == setup.annotator)).any():
+    state_ = signed_state(led, setup.ann_dir, clip_key, setup.annotator)
+    if state_ is not None and state_ != CHANGED:
         return f"This clip is signed off, so nothing was changed. {UNLOCK_HINT}"
     return None
+
+
+def sign_off_state(setup: Setup, clip_key: str) -> str | None:
+    """This annotator's sign-off of the clip: `ledger.CURRENT`, `CHANGED` (the marks file differs
+    from the one signed off), `UNVERIFIED` (the record holds no hash of it), or None."""
+    try:
+        led = read_ledger_from_config(setup.cfg, setup.ledger)
+    except (ValueError, OSError):
+        return None
+    return signed_state(led, setup.ann_dir, clip_key, setup.annotator)
 
 
 def _commit(setup: Setup, clip_key: str, marks: mk.Marks, edit: mk.Edit,
@@ -495,21 +499,19 @@ def _commit(setup: Setup, clip_key: str, marks: mk.Marks, edit: mk.Edit,
                        "copy). Nothing was saved. Press 'Reload this clip from its file' first.")
         return False
     try:
-        mk.apply_edit(marks, edit)
+        # Checks the file again under its lock, so another tab's save in between is not lost.
+        st.session_state["fingerprint"][clip_key] = mk.commit_edit(marks, edit, path, now)
+    except mk.StaleFileError:
+        flash("error", "This clip's marks file was changed elsewhere (another tab or a synced "
+                       "copy). Nothing was saved. Press 'Reload this clip from its file' first.")
+        return False
     except ValueError as exc:
         flash("warning", f"{str(exc)[:1].upper()}{str(exc)[1:]}. Nothing was changed.")
         return False
-    try:
-        mk.write_marks(marks, path)
     except OSError as exc:
-        mk.apply_edit(marks, mk.invert_edit(edit))
         flash("error", f"Could not save, so the change was undone: {exc}. Close the file in any "
                        "other program and try again.")
         return False
-    try:
-        st.session_state["fingerprint"][clip_key] = mk.fingerprint(path)
-    except OSError:
-        st.session_state["fingerprint"][clip_key] = None   # the next save then asks for a reload
     try:
         log_save(setup.log, clip_key, st.session_state["fingerprint"][clip_key])
     except OSError as exc:
@@ -532,6 +534,45 @@ def _undo(setup: Setup, clip_key: str, marks: mk.Marks) -> None:
     if stack and _commit(setup, clip_key, marks, mk.invert_edit(stack[-1]), undo=False):
         stack.pop()
         flash("success", "Undone.")
+
+
+def nearest_mark(schema: LabelSchema, marks: mk.Marks, mode: str, n: int, lo: int,
+                 hi: int) -> tuple[str, tuple] | None:
+    """(class, mark) of the mark in view [lo, hi) nearest sample `n`: of the class being marked,
+    or of any class in Move view. An interval is at distance 0 from a sample inside it."""
+    classes = schema.classes if mode == MOVE else (schema.get(mode),)
+    best = None
+    for k in classes:
+        if k.kind == "point":
+            items = [(abs(q - n), p) for p in marks.points[k.name] for q in (p[0],)
+                     if lo <= q < hi]
+        else:
+            items = [(max(a - n, n - b, 0), p) for p in marks.intervals[k.name]
+                     for a, b in (p[:2],) if b > lo and a < hi]
+        for dist, item in items:
+            if best is None or dist < best[0]:
+                best = (dist, k.name, item)
+    return None if best is None else (best[1], best[2])
+
+
+def _last_click(clip_key: str) -> int | None:
+    last = st.session_state.get("last_click")
+    return last[1] if last is not None and last[0] == clip_key else None
+
+
+def _delete_near(setup: Setup, c: Clip, marks: mk.Marks, mode: str, lo: int, hi: int) -> None:
+    """Delete the mark nearest the last click on this clip, within the view."""
+    n = _last_click(c.key)
+    if n is None:
+        flash("info", f"Nothing deleted: {KEYS['delete_near'][0]} deletes the mark nearest your "
+                      "last click on this clip, and there has been no click yet.")
+        return
+    hit = nearest_mark(setup.schema, marks, mode, n, lo, hi)
+    if hit is None:
+        flash("info", "Nothing deleted: no mark is in the view.")
+        _fresh_selection()
+        return
+    _delete(setup, c.key, marks, (hit[0], hit[1], None))
 
 
 def _delete(setup: Setup, clip_key: str, marks: mk.Marks, edit: mk.Edit) -> None:
@@ -672,6 +713,11 @@ def _on_goto(key: str, counter: str) -> None:
     t = _picked(key, ("goto", "goto_s"), "t")
     if t is not None:
         st.session_state["_goto_t"] = float(t)
+        ck = st.session_state.get("clip_key")
+        if ck is not None:
+            fs = st.session_state.get("_fs")
+            if fs:
+                st.session_state["last_click"] = (ck, round(float(t) * fs))
         st.session_state[counter] = st.session_state.get(counter, 0) + 1
         _moved()
 
@@ -727,6 +773,7 @@ def _on_pick(key: str, setup: Setup, c: Clip, marks: mk.Marks, channel: int, mod
 
 def _on_click(setup: Setup, c: Clip, marks: mk.Marks, n: int, channel: int, mode: str) -> None:
     """What a marking click does. `n` is the clicked column's sample index and nothing else."""
+    st.session_state["last_click"] = (c.key, int(n))
     pk = _pending_key(c.key)
     pending = st.session_state.get(pk)
     reason = lock_reason(setup, c.key)
@@ -818,13 +865,8 @@ def _own_marks(schema: LabelSchema, marks: mk.Marks, lo: int, hi: int, fs: int,
 
 def _click_layer(name: str, lo: int, hi: int, fs: int, xs: alt.Scale,
                  yr: tuple[float, float]) -> alt.Chart:
-    """Transparent columns, one per sample, on top of a panel: each holds its sample index and
-    nothing else. The selection toggles, so two clicks merged into one event both arrive."""
-    pick = alt.selection_point(name=name, fields=["n"], on="click", clear=False, toggle="true")
-    return alt.Chart(click_columns(lo, hi, fs)).mark_rect(
-        opacity=0.001, cursor="crosshair", tooltip=False).encode(
-        x=alt.X("t:Q", scale=xs), x2="t2:Q", y=alt.datum(yr[0]),
-        y2=alt.datum(yr[1])).add_params(pick)
+    """`_ui.click_layer`: one click column per sample of the view."""
+    return _ui.click_layer(name, lo, hi, fs, xs, yr)
 
 
 def _panel_title(schema: LabelSchema, kind: str) -> str:
@@ -834,20 +876,16 @@ def _panel_title(schema: LabelSchema, kind: str) -> str:
 
 def _spec(setup: Setup, c: Clip, channel: int, kind: str, lo: int, hi: int, xs: alt.Scale,
           height: int) -> tuple[alt.Chart, tuple[float, float]]:
+    """One spectrogram panel over [lo, hi). A view holding more than `display.max_chart_cells`
+    cells has its columns max-pooled, so a short loud event keeps its level in a long view."""
     panel = getattr(c.d, kind)
     t, f, db, limits = _ui.spectrogram(c.ref, channel, panel, c.d)
-    cells = spectrogram_cells(t, f, db, panel, (lo - 0.5) / c.fs, (hi - 0.5) / c.fs, limits)
+    cells = spectrogram_cells(t, f, db, panel, (lo - 0.5) / c.fs, (hi - 0.5) / c.fs, limits,
+                              int(setup.cfg["display"]["max_chart_cells"]))
     chart = _ui.spectrogram_layer(cells, panel, f, xs, c.d.colour_span_db,
                                   _panel_title(setup.schema, kind),
-                                  int(setup.cfg["display"]["chart_width_px"]), height)
+                                  _ui.chart_width(setup.cfg), height)
     return chart, frequency_edges(f, panel)
-
-
-def _cells_in_view(setup: Setup, c: Clip, channel: int, kind: str, lo: int, hi: int) -> int:
-    panel = getattr(c.d, kind)
-    t, f, _, _ = _ui.spectrogram(c.ref, channel, panel, c.d)
-    lo_s, hi_s, hop = (lo - 0.5) / c.fs, (hi - 0.5) / c.fs, panel.hop_s
-    return int(((t + hop / 2 > lo_s) & (t - hop / 2 < hi_s)).sum()) * len(f)
 
 
 # --------------------------------------------------------------------------------- panels
@@ -928,31 +966,32 @@ def _strip(setup: Setup, c: Clip, shown: np.ndarray, lo: int, hi: int, channel: 
     base = alt.Chart(frame)
     trace = (base.mark_line(color=_ui.TRACE_COLOUR, strokeWidth=1) if raw
              else base.mark_rule(color=_ui.TRACE_COLOUR)).encode(
-        x=alt.X("t:Q", scale=xs, title=None), y=alt.Y("lo:Q", scale=ys, axis=None),
+        x=alt.X("t:Q", scale=xs, title=None),
+        y=alt.Y("lo:Q", scale=ys, axis=_ui.y_axis("strip", labels=False, ticks=False)),
         **({} if raw else {"y2": "hi:Q"}))
     box = alt.Chart(pd.DataFrame({"a": [(lo - 0.5) / fs], "b": [(hi - 0.5) / fs]})).mark_rect(
         color=_ui.VIEW_COLOUR, opacity=0.15, stroke=_ui.VIEW_COLOUR, strokeWidth=2).encode(
         x="a:Q", x2="b:Q")
     centre = (lo + hi) // 2
-    width = int(setup.cfg["display"]["chart_width_px"])
     h = int(setup.cfg["display"]["context_strip_height_px"])
     if interval and d.interval is not None:
         h = h * 2 // 3       # two panels in the height of one, so the view stays on screen
     layers = [trace, box, *_own_marks(setup.schema, marks, a, b, fs, pending, upto=centre),
               _ui.nav_layer(a, b, fs, xs, (-ymax, ymax), d.survey_columns)]
-    chart = alt.layer(*layers).properties(width=width, height=h)
-    if interval and d.interval is not None:
-        spec, fr = _spec(setup, c, channel, "interval", a, b, xs, h)
-        lower = [spec, box,
-                 *_own_marks(setup.schema, marks, a, b, fs, pending, on_spectrogram=True,
-                             upto=centre),
-                 _ui.nav_layer(a, b, fs, xs, fr, d.survey_columns, name="goto_s")]
-        chart = alt.vconcat(chart, alt.layer(*lower).properties(width=width, height=h)) \
-            .resolve_scale(x="shared")
-    _nav_chart(chart, "strip_key", width="content")
-    st.caption(f"The strip: {c.names[channel]} over {(b - a) / fs:g} s around the view (blue "
-               f"box). Click it to move the view; {KEYS['jump_fwd'][0]} and "
-               f"{KEYS['jump_back'][0]} page through it.")
+    chart = alt.layer(*layers).properties(**_ui.sized(setup.cfg, h))
+    with st.container(gap=None):
+        _nav_chart(chart, "strip_key", width=_ui.draw_width(setup.cfg),
+                   alt=f"The strip: {c.names[channel]} over {(b - a) / fs:g} s around the view")
+        if interval and d.interval is not None:
+            spec, fr = _spec(setup, c, channel, "interval", a, b, xs, h)
+            lower = [spec, box,
+                     *_own_marks(setup.schema, marks, a, b, fs, pending, on_spectrogram=True,
+                                 upto=centre),
+                     _ui.nav_layer(a, b, fs, xs, fr, d.survey_columns, name="goto_s")]
+            _nav_chart(alt.layer(*lower).properties(**_ui.sized(setup.cfg, h)),
+                       "strip_spec_key", width=_ui.draw_width(setup.cfg),
+                       alt="The strip's interval spectrogram")
+
 
 
 def _view(setup: Setup, c: Clip, shown: np.ndarray, lo: int, hi: int, channel: int, mode: str,
@@ -965,7 +1004,6 @@ def _view(setup: Setup, c: Clip, shown: np.ndarray, lo: int, hi: int, channel: i
     """
     d, fs = c.d, c.fs
     cfg_d = setup.cfg["display"]
-    width = int(cfg_d["chart_width_px"])
     sel, raw = trace_frame(shown[:, channel:channel + 1], fs, lo, hi, d.view_max_raw)
     sel = sel.assign(ch=channel)
     others, others_raw = None, False
@@ -974,14 +1012,21 @@ def _view(setup: Setup, c: Clip, shown: np.ndarray, lo: int, hi: int, channel: i
         rest = [k for k in range(c.n_ch) if k != channel]
         # Only the view is copied, never the whole clip.
         others, others_raw = trace_frame(shown[lo:hi][:, rest], fs, 0, hi - lo,
-                                         min(d.view_max_raw, 2 * width))
+                                         min(d.view_max_raw,
+                                             2 * _ui.columns_budget(setup.cfg, d)))
         others["t"] += lo / fs
         others["ch"] = np.asarray(rest)[others["ch"].to_numpy()]
     drawn = sel if others is None else pd.concat([sel, others])
     ymax = max(float(y_ref), float(np.abs(drawn[["lo", "hi"]].to_numpy()).max())) * 1.1 or 1.0
     xs = alt.Scale(domain=[(lo - 0.5) / fs, (hi - 0.5) / fs], nice=False)
     ys = alt.Scale(domain=[-ymax, ymax])
-    wave = []
+    marking = mode != MOVE
+    point_mode = marking and setup.schema.get(mode).kind == "point"
+    settle = math.ceil(d.settling_s * fs) if point_mode and d.settling_s else 0
+    band = interval_trace_band(setup, c, mode)
+    if band is not None:
+        settle = math.ceil(filter_settling_s(*band, fs) * fs)
+    wave = _ui.edge_layers(lo, hi, c.n, settle, xs, (-ymax, ymax))
     if others is not None:
         chart_o = alt.Chart(others)
         wave.append(chart_o.mark_line(color=_ui.GREY, opacity=0.35, strokeWidth=1,
@@ -990,47 +1035,54 @@ def _view(setup: Setup, c: Clip, shown: np.ndarray, lo: int, hi: int, channel: i
             else chart_o.mark_rule(color=_ui.GREY, opacity=0.35, clip=True).encode(
                 x=alt.X("t:Q", scale=xs), y=alt.Y("lo:Q", scale=ys), y2="hi:Q", detail="ch:N"))
     enc = {"x": alt.X("t:Q", scale=xs, title="seconds"),
-           "y": alt.Y("lo:Q", scale=ys, title=c.names[channel])}
+           "y": alt.Y("lo:Q", scale=ys, axis=_ui.y_axis(c.names[channel]))}
     wave.append(alt.Chart(sel).mark_line(color=_ui.TRACE_COLOUR, strokeWidth=1).encode(**enc)
                 if raw else
                 alt.Chart(sel).mark_rule(color=_ui.TRACE_COLOUR).encode(**enc, y2="hi:Q"))
     pending = st.session_state.get(_pending_key(c.key))
     wave += _own_marks(setup.schema, marks, lo, hi, fs, pending)
-    marking = mode != MOVE
     wave.append(_click_layer("pick_w", lo, hi, fs, xs, (-ymax, ymax)) if marking
                 else _ui.nav_layer(lo, hi, fs, xs, (-ymax, ymax), d.survey_columns))
-    panels = [alt.layer(*wave).properties(width=width, height=int(cfg_d["view_height_px"]))]
-    images = []
+    panels = [("wave", alt.layer(*wave).properties(
+        **_ui.sized(setup.cfg, cfg_d["view_height_px"])))]
     interval_mode = marking and setup.schema.get(mode).kind == "interval"
-    for kind in ("point", "interval"):
-        if getattr(d, kind) is None:
-            continue
-        if _cells_in_view(setup, c, channel, kind, lo, hi) > int(cfg_d["max_chart_cells"]):
-            images.append(kind)
-            continue
+    kinds = [k for k in ("point", "interval") if getattr(d, k) is not None]
+    for kind in kinds:
         spec, fr = _spec(setup, c, channel, kind, lo, hi, xs, int(cfg_d["spectrogram_height_px"]))
         layers = [spec, *_own_marks(setup.schema, marks, lo, hi, fs, pending,
                                     on_spectrogram=True)]
         if kind == "point" and interval_mode:
             layers.append(_click_layer("pick_p", lo, hi, fs, xs, fr))
-        panels.append(alt.layer(*layers).properties(width=width,
-                                                    height=int(cfg_d["spectrogram_height_px"])))
-    chart = alt.vconcat(*panels).resolve_scale(x="shared")
-    if marking:
-        # One chart per clip and mode, kept across marks; a new epoch clears its selection.
-        epoch = st.session_state.get("mark_epoch", 0)
-        key = f"mark_{c.key}_{_mode_key(setup.schema, mode)}_{epoch}"
-        _ui.draw_chart(chart, key=key,
-                       on_select=lambda: _on_pick(key, setup, c, marks, channel, mode))
-    else:
-        _nav_chart(chart, "chart_key")
-    for kind in images:
-        png = _ui.spectrogram_png(c.ref, channel, getattr(d, kind), d, lo / fs, hi / fs, width,
-                                  int(cfg_d["spectrogram_height_px"]),
-                                  _panel_title(setup.schema, kind))
-        if png is not None:
-            st.image(png, width=width)
-    st.caption(_legend(setup.schema))
+        panels.append((kind, alt.layer(*layers).properties(
+            **_ui.sized(setup.cfg, cfg_d["spectrogram_height_px"]))))
+    alt_text = (f"The view: {c.names[channel]}, {_t(lo, fs)} to {_t(hi, fs)} s, with "
+                + " and ".join(f"the {_panel_title(setup.schema, k)} spectrogram" for k in kinds)
+                + " under it")
+    # One chart per panel, each as wide as the page: a stacked chart would be wider than it by
+    # its axis labels. Every y-axis takes the same width, so the panels line up.
+    epoch = st.session_state.get("mark_epoch", 0)
+    with st.container(gap=None):
+        for tag, chart in panels:
+            kw = {"width": _ui.draw_width(setup.cfg),
+                  "alt": alt_text if tag == "wave" else f"The {tag} spectrogram of the view"}
+            if marking and (tag == "wave" or (tag == "point" and interval_mode)):
+                # One chart per clip and mode, kept across marks; a new epoch clears it.
+                key = f"mark_{c.key}_{_mode_key(setup.schema, mode)}_{epoch}" \
+                    + ("" if tag == "wave" else f"_{tag}")
+                _ui.draw_chart(chart, key=key, on_select=lambda k=key: _on_pick(
+                    k, setup, c, marks, channel, mode), **kw)
+            elif tag == "wave":
+                _nav_chart(chart, "chart_key", **kw)
+            else:
+                _ui.draw_chart(chart, key=f"spec_{tag}_{c.key}", **kw)
+    note = " ".join(x for x in (
+        _ui.edge_note(lo, hi, c.n, fs, settle, [getattr(d, k) for k in kinds]),
+        _ui.pool_note(lo, hi, [getattr(d, k) for k in kinds], int(cfg_d["max_chart_cells"])))
+        if x)
+    strip = (f" The strip above the view shows {c.names[channel]} around it (blue box); click it "
+             f"to move the view, {KEYS['jump_fwd'][0]} and {KEYS['jump_back'][0]} page through "
+             "it." if hi - lo < _strip_len(setup.schema, mode, d) else "")
+    st.caption(_legend(setup.schema) + strip + (f" {note}" if note else ""))
 
 
 def _legend(schema: LabelSchema) -> str:
@@ -1056,7 +1108,8 @@ def status_text(schema: LabelSchema, c: Clip, mode: str, channel: int, pending: 
         colour = cls.colour
         if cls.kind == "point":
             text = f"A click marks a {cls.name} on {ch}, at the sample clicked."
-            advice = "On the strip, check before the first and after the last of each run."
+            advice = (f"Wrong mark? {KEYS['undo'][0]} undoes the last; the Marks list deletes "
+                      "any. On the strip, check before the first and after the last of each run.")
         elif pending is not None and pending["cls"] != cls.name:
             other = schema.get(pending["cls"])
             text = (f"A click marks nothing: a {other.name} is started. Press "
@@ -1091,7 +1144,8 @@ def _banner(setup: Setup, c: Clip, mode: str, channel: int, pending: dict | None
                    "from its file' before marking or signing off.")
 
 
-KEYS_PAUSE = "Keys pause while a box or tick has focus. Click a chart to resume."
+KEYS_PAUSE = ("Keys pause while you type in a box. Click an empty part of the page (not the "
+              "view) to use them again; a tick or a choice gives them back by itself.")
 CLARITY_CAPTION = "clarity (higher is clearer)"
 
 
@@ -1102,15 +1156,36 @@ def toolbar_rows(schema: LabelSchema, jump_s: float | None) -> list[list[tuple[s
     nav = [("step_back", "◀ step"), ("step_fwd", "step ▶"), ("jump_back", f"◀ {jump}"),
            ("jump_fwd", f"{jump} ▶"), ("prev_mark", "◀ mark"), ("next_mark", "mark ▶")]
     edit = [(f"mode_{_mode_key(schema, m)}", _mode_label(m)) for m in (MOVE, *schema.names)]
-    edit += [("undo", "Undo"), ("cancel", "Cancel start")]
+    edit += [("undo", "Undo"), ("delete_near", "✕ nearest"), ("cancel", "Cancel start")]
     rows = [nav]
     for i in range(0, len(edit), TOOLBAR_ROW_MAX):
         rows.append(edit[i:i + TOOLBAR_ROW_MAX])
     return rows
 
 
+def clarity_text(v: float) -> str:
+    """A clarity as shown: one decimal under 10, whole numbers above, `flat` for no noise."""
+    if not np.isfinite(v):
+        return "flat"
+    return f"{v:.1f}" if v < 10 else f"{v:.0f}"
+
+
+def clarity_caption(band_hz: tuple[float, float] | None, null: float, null95: float,
+                    lowered: list[tuple[str, float]] = ()) -> str:
+    """What the clarity numbers are read on, what Gaussian noise alone reads (its median and the
+    value it stays under in 95 % of views), and the channels whose own noise reads lower."""
+    on = "raw trace" if band_hz is None else f"{band_hz[0]:g}-{band_hz[1]:g} Hz"
+    out = (f"{CLARITY_CAPTION}, {on}; Gaussian noise alone ≈ {null:.1f}, under {null95:.1f} in "
+           "95% of views")
+    if lowered:
+        out += ("; a steady line lowers what noise alone reads on "
+                + ", ".join(f"{name} (≈ {v:.1f})" for name, v in lowered))
+    return out
+
+
 def _toolbar(setup: Setup, c: Clip, marks: mk.Marks, mode: str, channel: int, ck: str, lo: int,
-             hi: int, locked: bool, strip_len: int | None, clar: np.ndarray) -> None:
+             hi: int, locked: bool, strip_len: int | None, clar: np.ndarray,
+             clar_note: str) -> None:
     """The controls used on every mark, above the view, each with a key."""
     schema, n, fs = setup.schema, c.n, c.fs
     pending = st.session_state.get(_pending_key(c.key))
@@ -1131,6 +1206,11 @@ def _toolbar(setup: Setup, c: Clip, marks: mk.Marks, mode: str, channel: int, ck
                           disabled=neighbour_mark(times, centre, +1) is None),
         "undo": dict(key="undo_button", on_click=_undo, args=(setup, c.key, marks),
                      disabled=locked or not state("undo", {}).get(c.key)),
+        "delete_near": dict(key="delete_near", on_click=_delete_near,
+                            args=(setup, c, marks, mode, lo, hi),
+                            disabled=locked,
+                            help="Delete the mark nearest your last click, in the view. A "
+                                 "click itself only ever adds a mark."),
         # X, not Esc: Streamlit passes Esc through while a text box has focus.
         "cancel": dict(key="cancel_pending", on_click=_cancel_pending, args=(c.key,),
                        disabled=pending is None),
@@ -1148,7 +1228,6 @@ def _toolbar(setup: Setup, c: Clip, marks: mk.Marks, mode: str, channel: int, ck
             else:
                 kw = {"key": name, **actions[name]}
                 slot.button(label, shortcut=KEYS[name][0], width="stretch", **kw)
-    st.caption(KEYS_PAUSE)
     if c.n_ch <= DIGIT_CHANNELS:
         m = st.columns([1.3] + [1] * c.n_ch)
         m[0].markdown("**channel**")
@@ -1158,19 +1237,17 @@ def _toolbar(setup: Setup, c: Clip, marks: mk.Marks, mode: str, channel: int, ck
             m[k + 1].button(c.names[k], key=f"ch_{k}", on_click=set_state, args=("channel", k),
                             shortcut=str(k), width="stretch",
                             type="primary" if k == channel else "secondary")
-            m[k + 1].markdown(f"<div class='clarity'>{clar[k]:.0f}</div>" if np.isfinite(clar[k])
-                              else "<div class='clarity'>flat</div>", unsafe_allow_html=True)
-        m[0].caption(CLARITY_CAPTION)
+            m[k + 1].markdown(f"<div class='clarity'>{clarity_text(clar[k])}</div>",
+                              unsafe_allow_html=True)
+        m[0].caption(clar_note)
         return
     st.session_state["channel_select"] = channel
     a, b = st.columns([1.3, 4])
     a.selectbox("channel", list(range(c.n_ch)), key="channel_select",
                 on_change=_on_channel_select,
-                format_func=lambda k: f"{c.names[k]} ({clar[k]:.0f})" if np.isfinite(clar[k])
-                else f"{c.names[k]} (flat)")
-    b.caption(f"{CLARITY_CAPTION}: " + " · ".join(
-        f"{c.names[k]} {clar[k]:.0f}" if np.isfinite(clar[k]) else f"{c.names[k]} flat"
-        for k in range(c.n_ch)))
+                format_func=lambda k: f"{c.names[k]} ({clarity_text(clar[k])})")
+    b.caption(f"{clar_note}: " + " · ".join(f"{c.names[k]} {clarity_text(clar[k])}"
+                                            for k in range(c.n_ch)))
 
 
 def _set_edge(setup: Setup, clip_key: str, marks: mk.Marks, cls: str, item: tuple, fs: int,
@@ -1194,8 +1271,10 @@ def _set_edge(setup: Setup, clip_key: str, marks: mk.Marks, cls: str, item: tupl
 def _marks_editor(setup: Setup, c: Clip, marks: mk.Marks, lo: int, hi: int, ck: str,
                   locked: bool) -> None:
     """Delete, adjust or go to marks. Every mark is listed, point marks `marks_list_max` to a page;
-    when the view moves, the page holding the view's first mark opens. Widgets are keyed on the
-    mark itself, never its place in the list, so deleting one never hands its values to the next.
+    the marks in the view come first, marked `· in view`, and the pages hold the rest in time
+    order. Widgets are keyed on the mark itself, never its place in the list, so deleting one
+    never hands its values to the next. A pair flagged as one event marked twice gets a delete
+    button for each of its marks.
     """
     fs, schema = c.fs, setup.schema
     cap = int(setup.cfg["marking"]["marks_list_max"])
@@ -1210,27 +1289,31 @@ def _marks_editor(setup: Setup, c: Clip, marks: mk.Marks, lo: int, hi: int, ck: 
             pts = sorted(marks.points[cls.name])
             if not pts:
                 continue
-            first = 0
-            pages = -(-len(pts) // cap)
+            here = [p for p in pts if lo <= p[0] < hi]
+            pts = here + [p for p in pts if not lo <= p[0] < hi]
+            first, pages = 0, -(-len(pts) // cap)
             if pages > 1:
                 pk = f"page_{c.key}_{cls.name}"
                 if st.session_state.get(f"{pk}_lo") != lo:
-                    # The view moved: open the page holding its first mark.
-                    here = next((i for i, p in enumerate(pts) if p[0] >= lo), len(pts) - 1)
-                    st.session_state[pk] = here // cap + 1
+                    # The view moved: open the first page, where its marks are.
+                    st.session_state[pk] = 1
                     st.session_state[f"{pk}_lo"] = lo
                 st.session_state[pk] = min(int(st.session_state.get(pk, 1)), pages)
                 page = st.number_input(f"{cls.name} marks: page (of {pages})", 1, pages, step=1,
                                        key=pk)
                 first = (int(page) - 1) * cap
             shown = pts[first:first + cap]
-            st.caption(f"{cls.name} marks {first + 1}-{first + len(shown)} of {len(pts)}")
+            st.caption(f"{cls.name} marks {first + 1}-{first + len(shown)} of {len(pts)}, "
+                       f"the {len(here)} in view first")
             for p in shown:
-                a, g, b = st.columns([4, 1, 1])
-                a.write(f"{cls.name} {_t(p[0], fs)} s · {c.names[p[1]]}")
+                a, g, b = st.columns([3, 2, 2])
+                a.write(f"{cls.name} {_t(p[0], fs)} s · {c.names[p[1]]}"
+                        + (" · in view" if lo <= p[0] < hi else ""))
                 tag = f"{c.key}_{cls.name}_{p[0]}_{p[1]}"
-                g.button("go to", key=f"gp_{tag}", on_click=_go_to, args=(ck, p[0] / fs))
-                b.button("delete", key=f"dp_{tag}", disabled=locked,
+                # Each button names its mark, so a screen reader or a glance tells them apart.
+                g.button(f"go to {_t(p[0], fs)} s", key=f"gp_{tag}", on_click=_go_to,
+                         args=(ck, p[0] / fs))
+                b.button(f"delete {_t(p[0], fs)} s", key=f"dp_{tag}", disabled=locked,
                          on_click=_delete, args=(setup, c.key, marks, (cls.name, p, None)))
         for cls in schema.intervals:
             for item in list(marks.intervals[cls.name]):
@@ -1239,7 +1322,7 @@ def _marks_editor(setup: Setup, c: Clip, marks: mk.Marks, lo: int, hi: int, ck: 
                 k0, k1 = f"s0_{tag}", f"s1_{tag}"
                 st.session_state.setdefault(k0, s0 / fs)
                 st.session_state.setdefault(k1, s1 / fs)
-                a, b, d, g, e = st.columns([3, 2, 2, 1, 1])
+                a, b, d, g, e = st.columns([2, 2, 2, 2, 2])
                 a.write(f"{cls.name} {_t(s0, fs)}-{_t(s1, fs)} s · {c.names[ch]}")
                 args = (setup, c.key, marks, cls.name, item, fs, tag)
                 b.number_input("start s", 0.0, s1 / fs, step=1.0 / fs, format=f"%.{digits}f",
@@ -1247,8 +1330,10 @@ def _marks_editor(setup: Setup, c: Clip, marks: mk.Marks, lo: int, hi: int, ck: 
                 d.number_input("stop s", s0 / fs, c.n / fs, step=1.0 / fs,
                                format=f"%.{digits}f", key=k1, disabled=locked,
                                on_change=_set_edge, args=args)
-                g.button("go to", key=f"go_{tag}", on_click=_go_to, args=(ck, s0 / fs))
-                e.button("delete", key=f"ds_{tag}", disabled=locked, on_click=_delete,
+                g.button(f"go to {_t(s0, fs)} s", key=f"go_{tag}", on_click=_go_to,
+                         args=(ck, s0 / fs))
+                e.button(f"delete {_t(s0, fs)}-{_t(s1, fs)} s", key=f"ds_{tag}",
+                         disabled=locked, on_click=_delete,
                          args=(setup, c.key, marks, (cls.name, item, None)))
     tol = float(setup.cfg["marking"]["duplicate_warn_ms"])
     for cls in schema.points:
@@ -1258,6 +1343,12 @@ def _marks_editor(setup: Setup, c: Clip, marks: mk.Marks, lo: int, hi: int, ck: 
             st.warning(f"{cls.name} marks closer than {tol:g} ms (one event marked twice?): "
                        + ", ".join(f"{_t(p[i][0], fs)}/{_t(p[j][0], fs)} s" for i, j in dups)
                        + ". Sign-off refuses a clip with such a pair; delete one of each.")
+            for i, j in dups:
+                row = st.columns(4)
+                for slot, q in zip(row, (p[i], p[j]), strict=False):
+                    slot.button(f"delete {_t(q[0], fs)} s", key=f"dd_{c.key}_{cls.name}_{q[0]}_"
+                                f"{q[1]}_{i}_{j}", disabled=locked, on_click=_delete,
+                                args=(setup, c.key, marks, (cls.name, q, None)))
     for cls in schema.intervals:
         over = marks.overlapping_intervals(cls.name)
         if over:
@@ -1353,16 +1444,25 @@ def _shown_pct(seen: np.ndarray) -> int:
     return int(np.floor(100 * float(seen.mean())))
 
 
+def needs_look(cls: LabelClass, marks: mk.Marks) -> bool:
+    """Whether signing off `cls` needs its strip to have shown the whole clip: a point class with
+    marks, whose misses gather at the ends of a run, and any class with none, since signing it
+    off claims it is absent from the whole clip."""
+    if cls.kind == "point":
+        return True
+    return not marks.intervals[cls.name]
+
+
 def _short(setup: Setup, clip_key: str, n: int) -> list[str]:
-    """The point classes with marks whose strip has not shown the whole clip."""
+    """The classes `needs_look` names whose strip has not shown the whole clip."""
     marks = st.session_state.get("marks", {}).get(clip_key)
     if marks is None:
         return []
-    return [k.name for k in setup.schema.points
-            if marks.points[k.name] and _shown_pct(_seen_mask(clip_key, k.name, n)) < 100]
+    return [k.name for k in setup.schema.classes
+            if needs_look(k, marks) and _shown_pct(_seen_mask(clip_key, k.name, n)) < 100]
 
 
-def _do_sign_off(setup: Setup, clip_key: str, fs: int) -> None:
+def _do_sign_off(setup: Setup, clip_key: str, fs: int, n: int) -> None:
     pending = st.session_state.get(_pending_key(clip_key))
     if pending is not None:
         flash("error", f"A {pending['cls']} is started but not ended. End it or cancel it (X), "
@@ -1390,11 +1490,17 @@ def _do_sign_off(setup: Setup, clip_key: str, fs: int) -> None:
             log_save(setup.log, clip_key, fp)
         except OSError as exc:
             flash("warning", f"The log line could not be written: {exc}.")
+    audio = state("clip_sha256", {}).get(clip_key)
     try:
+        # The marks, rate, length and audio sha256 are those this screen showed, so a file
+        # changed since is refused rather than vouched for.
         res = sign_off_from_config(
             setup.cfg, setup.ledger, setup.annotator, [clip_key], queue_path=setup.queue_path,
             clip_set=list(setup.clip_paths), annotator_dir=setup.ann_dir,
-            clip_rate=lambda _k: fs, convention_version=setup.stamp.version or None)
+            clip_rate=lambda _k: fs, convention_version=setup.stamp.version or None,
+            expected_sha256={clip_key: st.session_state["fingerprint"].get(clip_key)},
+            clip_samples=lambda _k: n,
+            **({} if audio is None else {"clip_sha256": lambda _k: audio}))
     except SignOffRefused as exc:
         flash("error", f"Not signed off: {exc}")
         return
@@ -1409,29 +1515,29 @@ def _do_sign_off(setup: Setup, clip_key: str, fs: int) -> None:
 
 
 def _request_sign_off(setup: Setup, clip_key: str, n: int, fs: int) -> None:
-    """Sign off, or first ask when a point class has marks and its strip has not shown the whole
-    clip: missed events gather at the start and end of a run, and paging the strip with the marks
-    on it is the check that finds them. A clip with no point marks is not asked about."""
+    """Sign off, or first ask when a class `needs_look` and its strip has not shown the whole
+    clip: paging the strip, with the marks on it, is the check that finds a missed event."""
     if _short(setup, clip_key, n) and st.session_state.get(_pending_key(clip_key)) is None:
         st.session_state["confirm_sign_off"] = clip_key
         return
-    _do_sign_off(setup, clip_key, fs)
+    _do_sign_off(setup, clip_key, fs, n)
 
 
-def _sign_off_anyway(setup: Setup, clip_key: str, fs: int) -> None:
-    _do_sign_off(setup, clip_key, fs)
+def _sign_off_anyway(setup: Setup, clip_key: str, n: int, fs: int) -> None:
+    _do_sign_off(setup, clip_key, fs, n)
     # Cleared only on success, so after fixing a refusal the person is not asked again.
     if st.session_state.get("just_signed") == clip_key:
         st.session_state.pop("confirm_sign_off", None)
 
 
-def _go_unshown(setup: Setup, clip_key: str, n: int, fs: int, strip_len: int) -> None:
-    """Open the first point class still short, with the view where its first unshown stretch fills
+def _go_unshown(setup: Setup, clip_key: str, n: int, fs: int, d: Display) -> None:
+    """Open the first class still short, with the view where its first unshown stretch fills
     the strip."""
     st.session_state.pop("confirm_sign_off", None)
     short = _short(setup, clip_key, n)
     if not short:
         return
+    strip_len = _strip_len(setup.schema, short[0], d)
     first = _first_unshown(_seen_mask(clip_key, short[0], n))
     st.session_state[f"centre_{clip_key}"] = min((first + strip_len // 2) / fs, n / fs)
     st.session_state["mode"] = short[0]
@@ -1450,13 +1556,13 @@ def _sign_off_panel(setup: Setup, c: Clip, signed_at: str | None) -> dict | None
     ticks, slots = {}, {}
     for k in setup.schema.classes:
         ticks[k.name] = sb.checkbox(pass_label(k.name), key=f"done_{k.name}_{c.key}")
-        if k.kind == "point":
-            slots[k.name] = sb.empty()
+        slots[k.name] = sb.empty()
     act = sb.empty()
     why = sb.empty()
     sb.caption((f"Records every class under convention version {setup.stamp.version}."
                 if setup.stamp.configured else "No marking convention is set, so sign-offs carry "
-                "no convention stamp.") + " Sign off a clip even if it has no song.")
+                "no convention stamp.") + " Sign off a clip even if it has no song. A sign-off "
+                "cannot be undone: later changes need 'allow changes' and are logged.")
     return {"ticks": ticks, "slots": slots, "act": act, "why": why}
 
 
@@ -1491,18 +1597,23 @@ def _fill_sign_off(setup: Setup, panel: dict | None, c: Clip, stale: bool) -> No
             st.button("Sign off this clip", type="primary", disabled=not ready, width="stretch",
                       key="sign_off", on_click=_request_sign_off, args=(setup, c.key, n, fs))
         else:
+            marks = st.session_state["marks"][c.key]
             for name in short:
                 seen = _seen_mask(c.key, name, n)
+                cls = setup.schema.get(name)
+                none = not (marks.points[name] if cls.kind == "point" else marks.intervals[name])
+                why = (f"Signing off {name} with no marks says the clip holds none, anywhere."
+                       if none else "Marks at the start or end of a run are the easiest to miss.")
                 st.warning(f"**Before you sign off:** the {name} strip hasn't shown "
                            f"{_duration((n - int(seen.sum())) / fs)} of this clip since the tool "
-                           f"was opened, starting at {_first_unshown(seen) / fs:.1f} s. Marks at "
-                           "the start or end of a run are the easiest to miss. Page through it "
-                           "with F, then sign off.")
+                           f"was opened, starting at {_first_unshown(seen) / fs:.1f} s. {why} "
+                           f"Page through it with {KEYS['jump_fwd'][0]} in 'Mark {name}', then "
+                           "sign off.")
             st.button("Show the first part not yet shown", type="primary", width="stretch",
                       key="go_unshown", on_click=_go_unshown,
-                      args=(setup, c.key, n, fs, c.d.context_strip_len))
+                      args=(setup, c.key, n, fs, c.d))
             st.button("Sign off anyway", width="stretch", key="sign_anyway", disabled=not ready,
-                      on_click=_sign_off_anyway, args=(setup, c.key, fs))
+                      on_click=_sign_off_anyway, args=(setup, c.key, n, fs))
     needs = []
     if missing:
         needs.append("tick 'I have checked the whole clip' for " + ", ".join(missing))
@@ -1533,19 +1644,18 @@ def checklist_steps(setup: Setup, c: Clip, signed_at: str | None,
 
 
 def _checklist(slot, setup: Setup, c: Clip, signed_at: str | None, marks: mk.Marks) -> None:
-    """The steps for this clip on one line in `slot`, under the clip header."""
-    slot.markdown("**Steps:** " + " · ".join(
+    """The steps for this clip in `slot`, in the sidebar under the sign-off."""
+    slot.markdown("**Steps:** " + "  \n".join(
         f"{'✓' if ok else '○'} {text}" for ok, text in checklist_steps(setup, c, signed_at,
                                                                         marks)))
 
 
 def _package(setup: Setup) -> None:
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    out = (setup.root / RETURNS_DIR).resolve()
     try:
         check_not_practice(setup.root)
-        archive, names = package_return(setup.ann_dir, setup.ledger,
-                                        (setup.root / RETURNS_DIR).resolve(), setup.annotator,
-                                        stamp)
+        archive, names = package_return(setup.ann_dir, setup.ledger, out, setup.annotator,
+                                        new_pack_stamp(out, setup.annotator))
     except (Refused, ValueError, OSError) as exc:
         flash("error", f"Your work was not packaged: {exc}")
         return
@@ -1569,25 +1679,32 @@ def _return_panel(setup: Setup) -> None:
 def _help(setup: Setup, c: Clip) -> None:
     with st.sidebar.expander("Keys and help", key="help"):
         st.markdown(_ui.key_table(key_rows(setup.schema, c.n_ch)))
-        st.caption("Each button also shows its key. " + KEYS_PAUSE + " The status line above the "
-                   f"view always says what the next click will do. Move view "
+        st.caption(f"Each button also shows its key. {ALT_NOTE} " + KEYS_PAUSE
+                   + " The status line above the view always says what the next click will do. "
+                   "Move view "
                    f"({KEYS['mode_move'][0]}) never marks; open a mode to mark.")
-        st.caption(f"Spectrogram black is {c.d.floor_below_median_db:g} dB or more below this "
-                   "clip's median; plain noise has scattered black cells too. Reloading a clip "
-                   "from its file clears its undo history.")
+        st.caption(_ui.colour_note(c.d) + " Reloading a clip from its file clears its undo "
+                   "history.")
 
 
 # --------------------------------------------------------------------------------- the page
+
+@st.cache_data(max_entries=64, show_spinner=False)
+def _clip_sha256(ref: ClipRef) -> str:
+    """The sha256 of the clip file as `ref` saw it; a changed file is a new `ref`."""
+    return file_sha256(ref.path)
+
 
 def _load_clip(setup: Setup, clip_key: str) -> Clip:
     path = setup.clip_paths[clip_key]
     try:
         ref = ClipRef.of(path, setup.cfg.n_channels)
         x, fs = _ui.clip_data(ref)
+        state("clip_sha256", {})[clip_key] = _clip_sha256(ref)
         d = resolve_display(setup.cfg, fs)
     except (OSError, ValueError, ImportError) as exc:
-        st.error(f"Clip {clip_key} cannot be shown: {exc} Go on to another clip, and report this "
-                 "one.")
+        st.error(f"Clip {clip_key} cannot be shown: {_ui.sentence(exc)} Go on to another clip, and "
+                 "report this one.")
         st.stop()
     names = channel_names(setup.cfg, x.shape[1])
     if len(names) != x.shape[1]:
@@ -1623,8 +1740,7 @@ def _welcome(setup: Setup) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     """Draw the marking page. Runs inside a Streamlit script run."""
-    st.set_page_config(page_title="drosomark: mark", layout="wide")
-    st.markdown(_ui.CSS, unsafe_allow_html=True)
+    _ui.page_setup("drosomark: mark")
     message = _ui.take_flash()
     if message:
         st.toast(message[1])      # at once: a click that starts the next run cannot lose it
@@ -1709,10 +1825,17 @@ def _page(setup: Setup, message: tuple[str, str] | None) -> None:
               key="next_unsigned")
     clip_key = keys[i - 1]
     _on_clip_change(setup, clip_key)
+    _ui.scroll_to_top_on(clip_key)
     c = _load_clip(setup, clip_key)
-    _help(setup, c)
+    st.session_state["_fs"] = c.fs
     marks, stale = _marks(setup, c)
     signed_at = signed.get(clip_key)
+    sign_state = sign_off_state(setup, clip_key) if signed_at is not None else None
+    if sign_state == CHANGED:
+        # Edited after its sign-off: it counts as not done until it is signed off again.
+        st.warning(f"This clip changed since you signed it off ({when(signed_at)}). Check it "
+                   "and sign it off again; the new sign-off replaces the old one.")
+        signed_at = None
     locked = signed_at is not None and not st.session_state.get(f"unlock_{clip_key}")
     if locked:
         st.session_state[_pending_key(clip_key)] = None
@@ -1731,6 +1854,12 @@ def _page(setup: Setup, message: tuple[str, str] | None) -> None:
         _fresh_selection()
         st.session_state["_drawn_for"] = (clip_key, mode)
 
+    # The sign-off sits right under the clip controls, where it is seen without scrolling.
+    panel = _sign_off_panel(setup, c, signed_at)
+    if sign_state == UNVERIFIED:
+        sb.caption("This sign-off's record holds no hash of the marks file, so a change since "
+                   "then cannot be told.")
+    steps = sb.empty()
     sb.divider()
     if mode != MOVE:
         span = float(schema.get(mode).span_s)
@@ -1771,8 +1900,8 @@ def _page(setup: Setup, message: tuple[str, str] | None) -> None:
               width="stretch", key="reload",
               help="Read the marks file again, after it was changed in another tab or copy. "
                    "This clears the clip's undo history.")
-    sb.divider()
-    panel = _sign_off_panel(setup, c, signed_at)
+    _help(setup, c)
+    sb.caption(KEYS_PAUSE)
     sb.divider()
     if setup.practice:
         sb.caption("Practice set: nothing here is sent back, so there is no 'Package my work'.")
@@ -1783,12 +1912,6 @@ def _page(setup: Setup, message: tuple[str, str] | None) -> None:
         st.button(f"Signed off. Go to clip {nxt}, the next one not signed off ▶", type="primary",
                   key="go_next_unsigned", on_click=_set_clip, args=(nxt, len(keys)))
     st.subheader(f"clip {i} of {len(keys)} · {clip_key}")
-    counts = ", ".join(f"{len(marks.points[k.name])} {k.name}" if k.kind == "point"
-                       else f"{len(marks.intervals[k.name])} {k.name}" for k in schema.classes)
-    st.caption(f"signed off {n_signed} of {len(keys)} · mode: {_mode_label(mode)} · channel: "
-               f"{c.names[channel]} · view {_span_label(span)} · marks: {counts} · "
-               + (f"signed off {when(signed_at)}" if signed_at else "not signed off"))
-    steps = st.empty()
     pending = st.session_state.get(_pending_key(clip_key))
     tol = float(cfg["marking"]["duplicate_warn_ms"])
     _banner(setup, c, mode, channel, pending, _n_warnings(schema, marks, tol), stale, locked)
@@ -1796,36 +1919,96 @@ def _page(setup: Setup, message: tuple[str, str] | None) -> None:
     _ui.show_flash(message, toast=False)
     _ui.show_flash(_ui.take_flash())
     point_mode = mode != MOVE and schema.get(mode).kind == "point"
-    shown = _ui.trace(c.ref, c.d, point_mode)
-    clar = clarity(shown, lo, hi, _ui.noise(c.ref, c.d, point_mode))
+    band = interval_trace_band(setup, c, mode)
+    shown = _ui.band_trace(c.ref, *band) if band else _ui.trace(c.ref, c.d, point_mode)
+    clar, clar_note = clarity_in_view(setup, c, mode, lo, hi)
     strip_len = _strip_len(schema, mode, c.d)
     has_strip = hi - lo < strip_len
     _toolbar(setup, c, marks, mode, channel, ck, lo, hi, locked, strip_len if has_strip else None,
-             clar)
-    y_ref = float(_ui.y_ref(c.ref, c.d, point_mode)[channel])
+             clar, clar_note)
+    y_ref = float((_ui.band_y_ref(c.ref, *band, c.d.view_y_percentile) if band
+                   else _ui.y_ref(c.ref, c.d, point_mode))[channel])
     if has_strip:
         _strip(setup, c, shown, lo, hi, channel, marks, pending, y_ref, mode)
-    if point_mode:
+    if mode != MOVE:
         # Counted once the strip is sent, so a run cut short does not count a strip never
         # shown. It records where the person looked, never where song is.
-        count_shown(_seen_mask(clip_key, mode, c.n), lo, hi, c.n, c.d.context_strip_len,
-                    has_strip)
+        count_shown(_seen_mask(clip_key, mode, c.n), lo, hi, c.n, strip_len, has_strip)
     _fill_sign_off(setup, panel, c, stale)
     _checklist(steps, setup, c, signed_at, marks)
     _view(setup, c, shown, lo, hi, channel, mode, marks, show_others, y_ref)
-    if point_mode:
-        lo_hz, hi_hz = c.d.point_band_hz
+    if point_mode or band:
+        lo_hz, hi_hz = band[0] if band else c.d.point_band_hz
         st.caption(f"While marking {mode} the waveform is band-passed {lo_hz:g}-{hi_hz:g} Hz "
-                   "(zero phase, the same for every clip). Every other mode shows the raw trace.")
+                   "(zero phase, the same for every clip). Move view shows the raw trace.")
     a0, a1 = context_bounds(lo, hi, c.n, c.d.audio_context_len)
     au = st.columns(2)
-    au[0].caption(f"Listen: around this view ({(a1 - a0) / c.fs:.2f} s), {c.names[channel]}")
-    au[0].audio(_ui.audio(c.ref, c.d, channel, a0, a1), format="audio/wav")
+    around = f"around this view ({(a1 - a0) / c.fs:.2f} s), {c.names[channel]}"
+    au[0].caption(f"Listen: {around}")
+    with au[0]:
+        _ui.audio_player(_ui.audio(c.ref, c.d, channel, a0, a1), f"Audio {around}")
     au[1].caption(f"Listen: the whole clip, {c.names[channel]}")
-    au[1].audio(_ui.audio(c.ref, c.d, channel, 0, c.n), format="audio/wav")
+    with au[1]:
+        _ui.audio_player(_ui.audio(c.ref, c.d, channel, 0, c.n),
+                         f"Audio of the whole clip, {c.names[channel]}")
     _survey(setup, c, lo, hi, marks, channel)
     _marks_editor(setup, c, marks, lo, hi, ck, locked)
     _notes(setup, c, lo / c.fs, hi / c.fs)
+
+
+def interval_trace_band(setup: Setup, c: Clip,
+                        mode: str) -> tuple[tuple[float, float], int] | None:
+    """(band, order) the view's trace is band-passed on while marking an interval class with
+    `display.interval_band_passed` on: `review.envelope.interval_band_hz`, which keeps hum
+    outside it off the trace. None for the raw trace."""
+    if mode == MOVE or setup.schema.get(mode).kind != "interval":
+        return None
+    if not setup.cfg["display"]["interval_band_passed"]:
+        return None
+    env = setup.cfg["review"]["envelope"]
+    lo, hi = (float(v) for v in env["interval_band_hz"])
+    return ((lo, hi), int(env["butter_n"])) if hi < c.fs / 2 else None
+
+
+def clarity_band(setup, c, mode: str) -> tuple[float, float] | None:
+    """The band clarity is read on: the interval band (`review.envelope.interval_band_hz`) while
+    marking an interval class, else the point band-pass, else the interval band; None (the raw
+    trace) when neither applies. A raw trace would rank channels by their hum."""
+    interval = mode != MOVE and setup.schema.get(mode).kind == "interval"
+    if not interval and c.d.point_band_hz is not None:
+        return c.d.point_band_hz
+    if setup.schema.intervals:
+        lo, hi = (float(v) for v in setup.cfg["review"]["envelope"]["interval_band_hz"])
+        if hi < c.fs / 2:
+            return lo, hi
+    return c.d.point_band_hz
+
+
+def clarity_in_view(setup, c, mode: str, lo: int, hi: int) -> tuple[np.ndarray, str]:
+    """Per channel clarity in view on `clarity_band`, and the caption saying what it is. Takes
+    either app's setup and clip."""
+    band = clarity_band(setup, c, mode)
+    order = int(setup.cfg["review"]["envelope"]["butter_n"])
+    if band is None:
+        trace, noise = c.x, _ui.noise(c.ref, c.d, False)
+    elif band == c.d.point_band_hz:
+        trace, noise = _ui.trace(c.ref, c.d, True), _ui.noise(c.ref, c.d, True)
+    else:
+        trace, noise = _ui.band_trace(c.ref, band, order), _ui.band_noise(c.ref, band, order)
+    n = hi - lo
+    null = clarity_null(n, c.fs, band)
+    mcfg = setup.cfg["marking"]
+    tails = _ui.own_tail(c.ref, (band, order, c.d.butter_n), trace, noise,
+                         float(mcfg["clarity_tail_frac"]))
+    ratio = float(mcfg["clarity_line_ratio"])
+    lowered = []
+    for k, tail in enumerate(tails):
+        own = own_clarity_null(tail, trace.shape[0], n, c.fs, band,
+                               min_count=int(mcfg["clarity_min_count"]))
+        if own < ratio * null:
+            lowered.append((c.names[k], own))
+    return (clarity(trace, lo, hi, noise),
+            clarity_caption(band, null, clarity_null(n, c.fs, band, 0.95), lowered))
 
 
 if __name__ == "__main__":

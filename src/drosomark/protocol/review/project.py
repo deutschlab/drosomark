@@ -3,8 +3,10 @@ what trains. The review app and the command line read a project through this, so
 """
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pandas as pd
@@ -17,6 +19,7 @@ from drosomark.protocol.review.candidates import (
     Candidates,
     blind_names,
     read_candidates,
+    read_detector,
     regroup,
     stratum_bucket_values,
 )
@@ -121,10 +124,12 @@ class ReviewProject:
         """Read `candidates.csv` in `root` against the clip files in `clip_paths`.
 
         Refused: a value in `training.hold_reject_buckets` that no candidate has, since a gate on
-        it would wait on nothing.
+        it would wait on nothing, and a detector record that cannot be read
+        (`candidates.read_detector`).
         """
         root = Path(root)
         cands = read_candidates(root / CANDIDATES_FILE, cfg, clip_paths)
+        read_detector(root)
         t = cfg["training"]
         if t["hold_rejects"] and t["hold_reject_buckets"]:
             have = set(stratum_bucket_values(cands, cands.keys))
@@ -387,18 +392,20 @@ class ReviewProject:
         """Whether a closed group of the current round has no fixed order yet."""
         return bool(self._pending(stratum, state))
 
-    def _seeded(self, stratum: au.Stratum, state: ReviewState) -> list[str]:
-        """The fixed order, then the pending clips in the round's seeded order. Read only under
-        `spot_lock`, where it is fixed."""
-        return au.round_order(list(self.fixed(stratum, state)), self._pending(stratum, state),
-                              self.cfg, rule=self.rule(stratum, state))
-
     def uncovered(self, stratum: au.Stratum, state: ReviewState) -> list[str]:
-        """The clips of the stratum that entered it after their group's order was fixed in the
-        current round, so the round does not cover them."""
+        """The clips of the stratum the current round does not cover: those that entered it
+        after their group's order was fixed, and those in the order whose live decision is not
+        the one they entered it with."""
         fixed, done = self.fixed(stratum, state), self._fixed_groups(stratum, state)
         c = self.view(stratum, state)
-        return [k for k in self.pool(stratum, state) if k not in fixed and c.group_of(k) in done]
+        return [k for k in self.pool(stratum, state)
+                if (k not in fixed and c.group_of(k) in done)
+                or (k in fixed and state.live_id(k) != fixed[k])]
+
+    def covered(self, stratum: au.Stratum, state: ReviewState) -> set[str]:
+        """The clips of the current round's order still holding the decision they entered it
+        with."""
+        return {k for k, did in self.fixed(stratum, state).items() if state.live_id(k) == did}
 
     def open_groups(self, stratum: au.Stratum, state: ReviewState) -> dict[str, int]:
         """The groups with decided clips in the stratum whose pile is not closed and whose order
@@ -444,26 +451,45 @@ class ReviewProject:
         stored = state.settings.get((key, state.round_of(key)))
         if stored is not None:
             notes += au.settings_notes(stored, au.round_settings(self.cfg), rule.round_no)
+        if (key, rule.round_no) in state.rules:
+            notes.append(au.seed_note(rule))
         rep.notes[:0] = [n for n in notes if n]
+        rep.spent = [(q, r.alpha, r.tolerance) for q, r in self.round_rules(stratum, state)]
+        rep.budget = 1.0 - float(self.cfg["audit"]["conf"])
         return rep
+
+    def round_rules(self, stratum: au.Stratum, state: ReviewState) -> list[tuple[int, au.Rule]]:
+        """Each round of the stratum so far with the rule it is judged by: the stored one, else
+        the current config's for this round."""
+        out = []
+        for q in range(FIRST_ROUND, state.round_of(stratum.key) + 1):
+            got = state.rules.get((stratum.key, q))
+            out.append((q, got or au.Rule.from_config(self.cfg, q)))
+        return out
 
     def _fix_order(self, stratum: au.Stratum, state: ReviewState, reviewer: str = "") -> None:
         """Fix the place of every clip of the current round's order not fixed yet, whatever the
-        round's result, so every clip shown or judged has its place. The round's rule and
-        settings are stored with its first fixed clips; a round stored without settings gets
-        the current ones, with its own rule. The caller holds `spot_lock`."""
+        round's result, so every clip shown or judged has its place: the fixed clips, then the
+        pending ones, each group in the order of a seed drawn for it now (`audit.group_seeds`)
+        and stored with its rows. The round's rule and its settings are stored with its first
+        fixed clips; a round stored without settings gets the current ones, with its own rule.
+        The caller holds `spot_lock`."""
         fixed = self.fixed(stratum, state)
-        tail = [k for k in self._seeded(stratum, state)
-                if k not in fixed and k in state.decisions]
         r = state.round_of(stratum.key)
-        rule = self.rule(stratum, state)
+        rule = state.rules.get((stratum.key, r)) or au.new_rule(self.cfg, r)
+        pending = [k for k in self._pending(stratum, state)
+                   if k not in fixed and k in state.decisions]
+        group_of = self.view(stratum, state).group_of
+        seeds = au.group_seeds(rule, sorted({group_of(k) for k in pending}))
+        tail = au.order_by_group(pending, group_of, seeds)
         settings = au.dump_settings(au.round_settings(self.cfg, rule))
         if (fixed or tail) and (stratum.key, r) not in state.rules:
             append_round(self.paths, stratum.key, r, reviewer, rule.as_row(),
                          FIRST if r == FIRST_ROUND else "", settings)
         elif (fixed or tail) and (stratum.key, r) not in state.settings:
             append_round(self.paths, stratum.key, r, reviewer, settings=settings)
-        append_order(self.paths, stratum.key, r, [(k, state.live_id(k)) for k in tail])
+        append_order(self.paths, stratum.key, r,
+                     [(k, state.live_id(k), seeds[group_of(k)]) for k in tail])
 
     def fix_order(self, stratum: au.Stratum, reviewer: str = "") -> dict[str, str]:
         """Fix the current round's order as it stands, before a clip of it is shown; the fixed
@@ -500,7 +526,7 @@ class ReviewProject:
             if key not in state.decisions or not stratum.holds(
                     state.decisions[key], self.view(stratum, state).bucket_of(key), self.schema):
                 raise ValueError(f"the clip's decision is not in the stratum {stratum.label!r}")
-            if key not in self._seeded(stratum, state):
+            if key not in self.fixed(stratum, state) and key not in self._pending(stratum, state):
                 raise DecisionConflict("this clip is not in this round's order: its group still "
                                        "has undecided clips, or it entered the stratum after its "
                                        "group's order was fixed. The verdict was not saved.")
@@ -550,8 +576,9 @@ class ReviewProject:
         return rep.clean_so_far and bool(self.uncovered(stratum, state))
 
     def start_round(self, stratum: au.Stratum, reviewer: str) -> int:
-        """Start the stratum's next round, stored with the current config's rule and settings;
-        its number. Refused with DecisionConflict when `new_round_allowed` does not hold."""
+        """Start the stratum's next round, stored with the current config's rule, a drawn seed
+        (see `audit.new_rule`) and the current settings; its number. Refused with
+        DecisionConflict when `new_round_allowed` does not hold."""
         with spot_lock(self.paths):
             state = self.state()
             if not self.new_round_allowed(stratum, state):
@@ -561,7 +588,7 @@ class ReviewProject:
                                        "and some clips are not covered by this round.")
             failed = self.report(stratum, state).failed
             nxt = state.round_of(stratum.key) + 1
-            rule = au.Rule.from_config(self.cfg, nxt)
+            rule = au.new_rule(self.cfg, nxt)
             append_round(self.paths, stratum.key, nxt, reviewer, rule.as_row(),
                          NOT_CLEAN_BEFORE if failed else COVERAGE,
                          au.dump_settings(au.round_settings(self.cfg, rule)))
@@ -600,8 +627,10 @@ class ReviewProject:
         holds, each with the reason.
 
         A round that is not clean holds every clip of the stratum. A round whose groups in the
-        order are all clean holds the clips not in its order: clips of a group whose pile is
-        still open, and clips that entered after their group's order was fixed. A round opened
+        order are all clean holds the clips it does not cover: clips of a group whose pile is
+        still open, clips that entered after their group's order was fixed, and clips decided
+        again after they entered it, which train only once a round covers their new decision.
+        A round opened
         to cover late clips holds, until it is clean, only the clips the clean round before it
         did not cover (`carried`); if it is not clean, it holds every clip again.
         """
@@ -612,7 +641,7 @@ class ReviewProject:
             if rep.failed:
                 covered: set[str] = set()
             elif rep.clean_so_far:
-                covered = set(self.order(st, state)) | self.carried(st, state)
+                covered = self.covered(st, state) | self.carried(st, state)
             else:
                 covered = self.carried(st, state)
             waiting = set(self.open_groups(st, state))
@@ -690,9 +719,138 @@ class ReviewProject:
     def training_table(self, state: ReviewState) -> pd.DataFrame:
         """See `training.training_table`, with every reason a clip is held."""
         return tr.training_table(self.cands, state.decisions, state.rows, state.verdicts,
-                                 self.schema, held=self.held(state))
+                                 self.schema, held=self.held(state),
+                                 verdict_rows=state.verdict_rows)
+
+    def clean_coverage(self, state: ReviewState) -> tuple[dict[str, list[str]],
+                                                          dict[str, list[str]]]:
+        """Per clip, the strata whose current round is clean for every group in its order and
+        covers the clip (`covered`, and `carried` for a coverage round), and the strata whose
+        pool holds the clip."""
+        covered: dict[str, list[str]] = {}
+        holding: dict[str, list[str]] = {}
+        for st in self.strata():
+            pool = self.pool(st, state)
+            if not pool:
+                continue
+            for k in pool:
+                holding.setdefault(k, []).append(st.key)
+            rep = self.report(st, state)
+            if rep.failed:
+                keys: set[str] = set()
+            elif rep.clean_so_far:
+                keys = self.covered(st, state) | self.carried(st, state)
+            else:
+                keys = self.carried(st, state)
+            for k in pool:
+                if k in keys:
+                    covered.setdefault(k, []).append(st.key)
+        return covered, holding
+
+    def unclean_lines(self, state: ReviewState, table: pd.DataFrame) -> list[str]:
+        """A warning per stratum holding clips that train while its current round has not
+        passed, with how many."""
+        trains = set(table.loc[table["trains"], "clip_key"])
+        out = []
+        for st in self.strata():
+            n = len(trains & set(self.pool(st, state)))
+            if not n:
+                continue
+            rep = self.report(st, state)
+            if rep.passed:
+                continue
+            what = ("NOT CLEAN" if rep.failed else "clean so far, with groups still undecided"
+                    if rep.clean_so_far else "not checked to a result yet")
+            out.append(f"WARNING: {st.label}: round {rep.round_no} is {what}, and {n} clip(s) "
+                       "of this stratum train. Turn on a training gate for it "
+                       "(training.hold_strata, training.hold_rejects) to hold them until a "
+                       "round is clean.")
+        return out
+
+    def audit_lines(self, state: ReviewState, show_groups: bool = False) -> list[str]:
+        """The spot-check of every stratum and what trains, as lines of text; see
+        `drosomark audit-report`."""
+        out = [f"review of {self.root}: {len(self.cands.keys)} candidate(s), "
+               f"{len(state.decisions)} with a live decision, {len(state.verdicts)} with a live "
+               "spot-check verdict"]
+        if state.stale_decisions or state.stale_verdicts:
+            out.append(f"ignored as stale: {state.stale_decisions} decision(s) and "
+                       f"{state.stale_verdicts} verdict(s) made on files that have since changed")
+        for stratum in self.strata():
+            rep = self.report(stratum, state)
+            if not rep.n_pool:
+                continue
+            out.append("")
+            name = self.group_name(reveal=show_groups, cands=self.view(stratum, state))
+            out += au.report_lines(rep, name, reveal_open=show_groups)
+        table = self.training_table(state)
+        counts = table["status"].value_counts()
+        out.append("")
+        out.append("training: " + ", ".join(f"{int(counts.get(s, 0))} {w}"
+                                            for s, w in tr.STATUS_WORDS.items()))
+        out.append(f"{int(table['trains'].sum())} clip(s) train (accepted and negative).")
+        out += self.gate_lines(state)
+        out += self.unclean_lines(state, table)
+        return out
+
+    def export_record(self, state: ReviewState) -> dict[str, object]:
+        """What an export rests on: the tool, the settings in force, the hashes of the review's
+        files and of the detector record, and the audit report."""
+        import drosomark
+        from drosomark.protocol.provenance import (
+            combined_sha256,
+            file_sha256,
+            resolved_config_sha256,
+            tool_hashes,
+        )
+
+        p = self.paths
+        files = {"candidates.csv": self.root / CANDIDATES_FILE, "decisions.csv": p.decisions,
+                 "audit.csv": p.audit, "spot_order.csv": p.order, "spot_rounds.csv": p.rounds,
+                 "detector.json": p.detector}
+        settings = json.loads(json.dumps(self.cfg.raw))
+        return {"tool": {"version": drosomark.__version__,
+                         "sha256": combined_sha256(tool_hashes())},
+                "config": {"sha256": resolved_config_sha256(settings),
+                           "file": str(self.cfg.source) if self.cfg.source else None,
+                           "settings": settings},
+                "files_sha256": {n: file_sha256(f) if f.is_file() else None
+                                 for n, f in files.items()},
+                "detector": read_detector(self.root),
+                "audio": self.audio_record(),
+                "audit_report": self.audit_lines(state, show_groups=True),
+                "export_utc": datetime.now(UTC).isoformat(timespec="seconds")}
+
+    def audio_record(self) -> dict[str, object]:
+        """The audio the marks belong to: the reader used for each file extension among the
+        candidates, the sha256 of each candidate's clip file, and that the mean the readers
+        remove is removed for display only (the files are not changed)."""
+        from drosomark.protocol.provenance import file_sha256
+        from drosomark.readers import reader_for
+
+        paths = {k: self.clip_paths[k] for k in self.cands.keys}
+        readers = {}
+        for p in paths.values():
+            ext = p.suffix.lower()
+            if ext not in readers:
+                r = reader_for(p)
+                fn = getattr(r, "_fn", None)
+                obj = fn if fn is not None else type(r)
+                readers[ext] = f"{obj.__module__}.{obj.__qualname__}"
+        return {"readers": dict(sorted(readers.items())),
+                "mean_removed_for_display_only": True,
+                "clips_sha256": {k: file_sha256(p) for k, p in paths.items()}}
+
+    def export_table(self, state: ReviewState) -> pd.DataFrame:
+        """The manifest an export writes (see `training.manifest_table`)."""
+        covered, holding = self.clean_coverage(state)
+        return tr.manifest_table(self.training_table(state), self.cands, self.schema,
+                                 self.paths, covered, holding,
+                                 self.cfg["export"]["keep_columns"])
 
     def export_training(self, out_dir: str | Path, state: ReviewState | None = None) -> Path:
-        """Export what trains (see `training.export_training`)."""
+        """Export what trains, with a manifest of every candidate and the export record (see
+        `training.export_training`)."""
         state = state or self.state()
-        return tr.export_training(self.paths, self.training_table(state), self.schema, out_dir)
+        return tr.export_training(self.paths, self.export_table(state), self.schema, out_dir,
+                                  self.export_record(state))

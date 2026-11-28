@@ -2,14 +2,25 @@
 
 An empty annotation file looks the same whether the clip was opened or not; a ledger row says
 this annotator finished these classes on this clip under this convention. Columns:
-`clip_key, annotator, classes, reviewed_utc, convention_version, convention_sha256`. `classes` is
-`|`-joined, the convention columns are empty when none is configured, and extra columns are kept.
+`clip_key, annotator, classes, reviewed_utc, convention_version, convention_sha256,
+annotation_sha256, clip_sha256, samplerate, n_samples`. `classes` is `|`-joined, the convention
+columns are empty when none is configured, and extra columns are kept. `clip_sha256`,
+`samplerate` and `n_samples` describe the audio the marks were made on; they are blank when the
+caller did not give them, and read as blank when a ledger lacks them.
+
+`annotation_sha256` is the sha256 of the marks file the row vouches for, as it was checked. A
+file whose bytes differ reads as changed since its sign-off, and signing it off again
+replaces the row. A ledger without the column, or a row with it blank, is read as unverified:
+the marks it vouches for cannot be told from later edits, and the gold export refuses it until
+the clip is signed off again.
 """
 from __future__ import annotations
 
 import csv
 import io
+import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,7 +28,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from drosomark._io import atomic_csv, file_lock
+from drosomark._io import atomic_bytes, atomic_csv, file_lock
 from drosomark.config import Config
 from drosomark.protocol.convention import (
     DEFAULT_VERSION_PATTERN,
@@ -25,19 +36,41 @@ from drosomark.protocol.convention import (
     check_convention,
     configured_convention,
 )
-from drosomark.protocol.marks import annotation_path, close_pairs, read_annotation
+from drosomark.protocol.marks import (
+    annotation_path,
+    close_pairs,
+    empty_marks_bytes,
+    folder_lock,
+    read_annotation,
+    sha256_of,
+)
 from drosomark.protocol.names import check_annotator_id
 from drosomark.protocol.queue import assigned_clip_keys, read_queue
 from drosomark.schema import LabelSchema
 
-__all__ = ["CLASS_SEPARATOR", "REVIEW_COLUMNS", "REVIEW_LEDGER", "SignOff", "SignOffRefused",
+__all__ = ["ANNOTATION_SHA256", "AUDIO_COLUMNS", "CHANGED", "CLASS_SEPARATOR", "CLIP_SHA256",
+           "CURRENT", "N_SAMPLES", "REQUIRED_COLUMNS", "SAMPLERATE",
+           "REVIEW_COLUMNS", "REVIEW_LEDGER", "SignOff", "SignOffRefused", "UNVERIFIED",
            "check_annotator_id", "check_ledger_rows", "count_double_annotated", "own_ledger_rows",
-           "read_ledger", "read_ledger_from_config", "sign_off", "sign_off_from_config"]
+           "read_ledger", "read_ledger_from_config", "sign_off", "sign_off_from_config",
+           "sign_off_state", "signed_state"]
 
 REVIEW_LEDGER = "reviewed.csv"
-REVIEW_COLUMNS = ("clip_key", "annotator", "classes", "reviewed_utc",
-                  "convention_version", "convention_sha256")
+ANNOTATION_SHA256 = "annotation_sha256"
+# Every row has these; `annotation_sha256` is read as blank when a ledger lacks it.
+REQUIRED_COLUMNS = ("clip_key", "annotator", "classes", "reviewed_utc",
+                    "convention_version", "convention_sha256")
+CLIP_SHA256 = "clip_sha256"
+SAMPLERATE = "samplerate"
+N_SAMPLES = "n_samples"
+AUDIO_COLUMNS = (CLIP_SHA256, SAMPLERATE, N_SAMPLES)
+REVIEW_COLUMNS = (*REQUIRED_COLUMNS, ANNOTATION_SHA256, *AUDIO_COLUMNS)
+_OPTIONAL = (ANNOTATION_SHA256, *AUDIO_COLUMNS)    # read as blank when a ledger lacks them
 CLASS_SEPARATOR = "|"
+# What a sign-off row says of the marks file it vouches for.
+CURRENT = "current"          # the file's bytes are the ones signed off
+CHANGED = "changed"          # the file changed (or is gone) since the sign-off
+UNVERIFIED = "unverified"    # the row records no annotation_sha256
 _ALWAYS_FILLED = ("clip_key", "annotator", "classes", "reviewed_utc")
 _TRIMMED = ("clip_key", "annotator", "classes", "convention_version", "convention_sha256")
 
@@ -62,13 +95,16 @@ def _roster(annotators: Iterable[str] | None) -> set[str]:
 
 def _check(led: pd.DataFrame, where: str, schema: LabelSchema,
            annotators: Iterable[str], convention_required: bool) -> None:
-    missing = [c for c in REVIEW_COLUMNS if c not in led.columns]
+    missing = [c for c in REQUIRED_COLUMNS if c not in led.columns]
     if missing:
         remedy = ("it has no data rows, so rewrite its header" if led.empty else
                   f"it has {len(led)} data row(s): migrate them by hand, and do not delete it, "
                   "since nothing else records these sign-offs")
         raise ValueError(f"{where}: missing column(s) {missing}; expected {list(REVIEW_COLUMNS)}. "
                          f"{remedy}.")
+    for col in _OPTIONAL:
+        if col not in led.columns:
+            led[col] = ""
     if led.empty:
         return
     for col in _ALWAYS_FILLED:
@@ -95,12 +131,20 @@ def _check(led: pd.DataFrame, where: str, schema: LabelSchema,
         r = led.index[~version_set].tolist()[0]
         raise ValueError(f"{where}: row {r + 2} carries no convention stamp, but this project "
                          "marks under a convention, so which rules governed that pass is unknown.")
-    bad_hex = led.index[sha_set & ~led["convention_sha256"].str.fullmatch(r"[0-9a-f]{64}")]
-    if len(bad_hex):
-        r = bad_hex[0]
-        raise ValueError(f"{where}: row {r + 2} has convention_sha256 "
-                         f"{led.loc[r, 'convention_sha256']!r}, which is not 64 lowercase hex, so "
-                         "it can be compared with no file.")
+    for col in ("convention_sha256", ANNOTATION_SHA256, CLIP_SHA256):
+        cell = led[col].astype(str)
+        bad_hex = led.index[(cell != "") & ~cell.str.fullmatch(r"[0-9a-f]{64}")]
+        if len(bad_hex):
+            r = bad_hex[0]
+            raise ValueError(f"{where}: row {r + 2} has {col} {led.loc[r, col]!r}, which is not "
+                             "64 lowercase hex, so it can be compared with no file.")
+    for col in (SAMPLERATE, N_SAMPLES):
+        cell = led[col].astype(str)
+        bad = led.index[(cell != "") & ~cell.str.fullmatch(r"[1-9]\d*")]
+        if len(bad):
+            r = bad[0]
+            raise ValueError(f"{where}: row {r + 2} has {col} {led.loc[r, col]!r}, which is not "
+                             "a positive whole number.")
     roster = {str(a) for a in annotators}
     off = sorted(set(led["annotator"]) - roster)
     if off:
@@ -122,7 +166,8 @@ def _check(led: pd.DataFrame, where: str, schema: LabelSchema,
 
 def check_ledger_rows(led: pd.DataFrame, where: str, schema: LabelSchema,
                       annotators: Iterable[str], convention_required: bool) -> None:
-    """Refuse ledger rows that `read_ledger` would refuse; `where` names them in the message."""
+    """Refuse ledger rows that `read_ledger` would refuse; `where` names them in the message.
+    A frame without `annotation_sha256` or the audio columns gains them, blank."""
     _check(led, where, schema, _roster(annotators), convention_required)
 
 
@@ -157,6 +202,33 @@ def read_ledger_from_config(cfg: Config, path: str | Path) -> pd.DataFrame | Non
     conv_path, _ = configured_convention(cfg)
     return read_ledger(path, cfg.schema, cfg["assignment"]["annotators"],
                        convention_required=conv_path is not None)
+
+
+def sign_off_state(row: Mapping[str, str], annotation_file: str | Path) -> str:
+    """CURRENT when `annotation_file` holds the bytes `row` signed off, CHANGED when it differs
+    or is gone, UNVERIFIED when the row records no `annotation_sha256`."""
+    want = str(row.get(ANNOTATION_SHA256, "") or "")
+    if not want:
+        return UNVERIFIED
+    f = Path(annotation_file)
+    if not f.is_file():
+        return CHANGED
+    return CURRENT if sha256_of(f.read_bytes()) == want else CHANGED
+
+
+def signed_state(rows: pd.DataFrame | None, annotator_dir: str | Path, clip_key: str,
+                 annotator: str) -> str | None:
+    """`sign_off_state` of `annotator`'s row for `clip_key` in `rows`, or None when there is none.
+
+    CHANGED means the clip was edited after its sign-off and must be signed off again before it
+    counts as done.
+    """
+    if rows is None or not len(rows):
+        return None
+    mine = rows[(rows["clip_key"] == clip_key) & (rows["annotator"] == annotator)]
+    if mine.empty:
+        return None
+    return sign_off_state(mine.iloc[0], annotation_path(annotator_dir, clip_key))
 
 
 def count_double_annotated(rows: pd.DataFrame | None,
@@ -207,6 +279,8 @@ class SignOff:
 
     `n_mine` and `n_assigned` count this annotator's signed and assigned clips; `n_any` the queue
     clips with at least one sign-off; `n_double` those signed off by two or more distinct people.
+    `emptied` lists the clips that had no marks file, for which a header-only one was written;
+    `resigned` the clips whose earlier row was replaced, their marks having changed since it.
     """
 
     path: Path
@@ -217,6 +291,8 @@ class SignOff:
     n_any: int
     n_queue: int
     n_double: int
+    emptied: tuple[str, ...] = ()
+    resigned: tuple[str, ...] = ()
 
     def lines(self) -> list[str]:
         """The sign-off as sentences, for a terminal or a status line."""
@@ -226,10 +302,20 @@ class SignOff:
         r = self.rows.iloc[0]
         out.append(f"signed off {len(self.rows)} clip(s) for {r['annotator']!r} on "
                    f"{r['classes'].replace(CLASS_SEPARATOR, '+')} -> {self.path}")
+        if self.emptied:
+            out.append(f"{len(self.emptied)} clip(s) had no marks file ({_eg(self.emptied)}); an "
+                       "empty one was written: every class examined, none present.")
+        if self.resigned:
+            out.append(f"{len(self.resigned)} clip(s) were changed since their sign-off "
+                       f"({_eg(self.resigned)}); their sign-off records the marks as they are.")
         out.append(f"you have signed off {self.n_mine} of your {self.n_assigned} clip(s); "
                    f"{self.n_any} of {self.n_queue} in the queue carry at least one sign-off, and "
                    f"{self.n_double} carry sign-offs from two or more people.")
         return out
+
+
+def _eg(keys: Sequence[str]) -> str:
+    return keys[0] if len(keys) == 1 else f"e.g. {keys[0]}"
 
 
 def _classes(classes: Iterable[str] | str | None, schema: LabelSchema) -> list[str]:
@@ -246,6 +332,7 @@ def _classes(classes: Iterable[str] | str | None, schema: LabelSchema) -> list[s
 
 
 PerClip = Mapping[str, int] | Callable[[str], int]
+PerClipText = Mapping[str, str] | Callable[[str], str]
 
 
 def _per_clip(source: PerClip, key: str, what: str) -> int:
@@ -259,71 +346,101 @@ def _per_clip(source: PerClip, key: str, what: str) -> int:
     return int(value)
 
 
-def _check_annotation_files(keys: Sequence[str], annotator_dir: Path, schema: LabelSchema,
-                            chosen: Sequence[str], clip_rate: PerClip,
-                            clip_channels: PerClip | None, duplicate_warn_ms: float) -> None:
-    """Refuse the sign-off unless every clip's annotation file exists, reads for scoring, and holds
-    no two marks of a signed-off point class closer than `duplicate_warn_ms`."""
-    tol_ms = float(duplicate_warn_ms)
-    if not tol_ms > 0:
-        raise SignOffRefused(f"duplicate_warn_ms must be positive, got {duplicate_warn_ms!r}. "
+def _clip_sha(source: PerClipText, key: str) -> str:
+    try:
+        value = source(key) if callable(source) else source[key]
+    except KeyError:
+        raise SignOffRefused(f"no clip sha256 is known for clip {key}. Nothing was "
+                             "written.") from None
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise SignOffRefused(f"the clip sha256 of {key} must be 64 lowercase hex, got {value!r}. "
                              "Nothing was written.")
+    return value
+
+
+def _check_annotation_files(keys: Sequence[str], annotator_dir: Path, schema: LabelSchema,
+                            chosen: Sequence[str], rate: Mapping[str, int],
+                            channels: Mapping[str, int | None],
+                            samples: Mapping[str, int | None],
+                            duplicate_warn_ms: float) -> dict[str, bytes | None]:
+    """Each clip's marks file bytes as checked, None for a clip with no file.
+
+    Refuses the sign-off unless every file reads for scoring, every mark is on the clip's sample
+    grid (and, given a length, inside the clip), and no two marks of a signed-off point class
+    are closer than `duplicate_warn_ms`. The caller holds the folder's lock.
+    """
+    tol_ms = float(duplicate_warn_ms)
     points = [c.name for c in schema.points if c.name in chosen]
+    out: dict[str, bytes | None] = {}
     for k in keys:
         f = annotation_path(annotator_dir, k)
         if not f.is_file():
-            raise SignOffRefused(
-                f"no annotation file for {k} at {f}. A clip you were given always has one; if it "
-                "is gone, ask before restoring it, since restoring a whole folder replaces every "
-                "other mark. Nothing was written.")
-        n_ch = None if clip_channels is None else _per_clip(clip_channels, k, "channel count")
+            out[k] = None
+            continue
+        data = f.read_bytes()
+        out[k] = data
+        fs = rate[k]
         try:
-            ann = read_annotation(f, schema, n_ch)
+            ann = read_annotation(f, schema, channels[k], fs=fs, n_samples=samples[k], data=data)
         except ValueError as exc:
             raise SignOffRefused(f"{f} cannot be read as an annotation, so signing it off would "
-                                 f"record a pass over a file the scoring refuses. {exc} Nothing "
-                                 "was written.") from exc
+                                 f"record a pass over a file the scoring refuses. "
+                                 f"{str(exc).rstrip('.')}. Nothing was written.") from exc
         if ann.empty or not points:
             continue
-        fs = _per_clip(clip_rate, k, "sample rate")
         for name in points:
             t = np.sort(ann.loc[ann["name"].astype(str) == name, "start_seconds"]
                         .astype(float).to_numpy())
-            n = np.round(t * fs).astype(np.int64).tolist()
-            close = close_pairs(n, fs, tol_ms)
+            at = np.round(t * fs).astype(np.int64).tolist()
+            close = close_pairs(at, fs, tol_ms)
             if close:
                 i = close[0][0]
                 raise SignOffRefused(
                     f"{k} has {len(close)} pair(s) of {name} marks closer than {tol_ms:g} ms (e.g. "
                     f"{t[i]:.6f} and {t[i + 1]:.6f} s), which is one event marked twice. Delete "
                     "one of each pair, then sign off again. Nothing was written.")
+    return out
 
 
 def sign_off(ledger: str | Path, annotator: str, clip_keys: Sequence[str], *,
              schema: LabelSchema, annotators: Iterable[str], queue_keys: Sequence[str],
              assigned: Sequence[str], annotator_dir: str | Path, clip_rate: PerClip,
              duplicate_warn_ms: float, clip_channels: PerClip | None = None,
+             clip_samples: PerClip | None = None,
+             clip_sha256: PerClipText | None = None,
+             expected_sha256: Mapping[str, str | None] | None = None,
              classes: Iterable[str] | str | None = None,
              convention_version: str | None = None,
              convention_path: str | Path | None = None,
              version_pattern: str = DEFAULT_VERSION_PATTERN,
              person_of: Mapping[str, str] | None = None,
              utc: datetime | None = None) -> SignOff:
-    """Append one row per clip in `clip_keys` for `annotator` to `ledger`, under a file lock.
+    """Append one row per clip in `clip_keys` for `annotator` to `ledger`.
 
-    `classes` defaults to every schema class. `clip_rate` and `clip_channels` give each clip's rate
-    and channel count, as a mapping or a function of the key. `sign_off_from_config` derives
+    `classes` defaults to every schema class. `clip_rate`, `clip_channels` and `clip_samples` give
+    each clip's rate, channel count and length in samples, and `clip_sha256` the sha256 of its
+    audio file, as a mapping or a function of the key. The row records the rate, length and
+    audio sha256. `expected_sha256` gives the sha256 of each marks file as the caller showed it
+    (None for no file); a clip whose file differs is refused. `sign_off_from_config` derives
     `queue_keys` and `assigned` from the queue file.
+
+    The annotator folder's lock (`folder_lock`) and the ledger's lock are held from the check to
+    the write, so the row's `annotation_sha256` is of the bytes checked. A clip with no marks file
+    gets a header-only one: every class examined, none present. It is removed again when the
+    ledger write fails. A clip this annotator signed off whose marks changed since, whose row
+    records no hash, or whose row covers fewer classes, is signed off again in place of that row.
 
     Raises SignOffRefused, writing nothing, for:
 
     - an invalid or unrostered annotator, or unknown classes;
     - no clip, a repeated clip, or a clip not in the queue or not assigned;
-    - a missing or unreadable annotation file, a clip with no known rate, or two point marks
-      closer than `duplicate_warn_ms`;
+    - a clip with no known rate (or length, channel count or audio sha256 when those are given);
+    - an unreadable annotation file, a mark off the sample grid or outside the clip, two point
+      marks closer than `duplicate_warn_ms`, or a marks file other than `expected_sha256` says;
     - a missing, CRLF or unversioned convention, a version mismatch, or a version given with none;
     - a ledger the reader refuses;
-    - a clip this annotator already signed off, or one signed off under another convention.
+    - a clip this annotator already signed off with these very marks for these classes, or one
+      signed off under another convention.
     """
     ledger = Path(ledger)
     try:
@@ -375,12 +492,37 @@ def sign_off(ledger: str | Path, annotator: str, clip_keys: Sequence[str], *,
                 f"{stamp.version!r}. Pass the version the convention states, or the row records a "
                 "pass against rules you did not read. Nothing was written.")
     required = convention_path is not None
-
-    _check_annotation_files(keys, Path(annotator_dir), schema, chosen, clip_rate, clip_channels,
-                            duplicate_warn_ms)
+    annotator_dir = Path(annotator_dir)
+    tol_ms = float(duplicate_warn_ms)
+    if not tol_ms > 0:
+        raise SignOffRefused(f"duplicate_warn_ms must be positive, got {duplicate_warn_ms!r}. "
+                             "Nothing was written.")
+    # Every clip's audio facts are known before any lock is taken, file or no file.
+    rate = {k: _per_clip(clip_rate, k, "sample rate") for k in keys}
+    channels = {k: None if clip_channels is None else _per_clip(clip_channels, k, "channel count")
+                for k in keys}
+    samples = {k: None if clip_samples is None else _per_clip(clip_samples, k,
+                                                               "length in samples")
+               for k in keys}
+    audio = {k: "" if clip_sha256 is None else _clip_sha(clip_sha256, k) for k in keys}
 
     ledger.parent.mkdir(parents=True, exist_ok=True)
-    with file_lock(ledger):
+    with ExitStack() as held:
+        # The annotator's folder first, then the ledger: every writer takes them in this order.
+        held.enter_context(folder_lock(annotator_dir))
+        checked = _check_annotation_files(keys, annotator_dir, schema, chosen, rate, channels,
+                                          samples, tol_ms)
+        if expected_sha256 is not None:
+            seen = {k: None if b is None else sha256_of(b) for k, b in checked.items()}
+            moved = [k for k in keys if k not in expected_sha256 or expected_sha256[k] != seen[k]]
+            if moved:
+                raise SignOffRefused(
+                    f"{len(moved)} clip(s) have a marks file other than the one shown (e.g. "
+                    f"{moved[0]}): it changed after it was read. Reload the clip, check it, and "
+                    "sign off again. Nothing was written.")
+        empty = empty_marks_bytes()
+        sha = {k: sha256_of(empty if b is None else b) for k, b in checked.items()}
+        held.enter_context(file_lock(ledger))
         try:
             led = read_ledger(ledger, schema, roster, convention_required=required)
         except ValueError as exc:
@@ -388,13 +530,17 @@ def sign_off(ledger: str | Path, annotator: str, clip_keys: Sequence[str], *,
         created = led is None
         if led is None:
             led = pd.DataFrame(columns=list(REVIEW_COLUMNS), dtype=str)
-        mine_rows = set(zip(led["clip_key"], led["annotator"], strict=True))
-        repeats = [k for k in keys if (k, annotator) in mine_rows]
+        own = led[(led["annotator"] == annotator) & led["clip_key"].isin(keys)]
+        repeats = [k for k, h, c in zip(own["clip_key"], own[ANNOTATION_SHA256],
+                                        own["classes"], strict=True)
+                   if h == sha[k] and set(chosen) <= set(c.split(CLASS_SEPARATOR))]
         if repeats:
             raise SignOffRefused(
-                f"{len(repeats)} clip(s) already carry a sign-off by {annotator!r} (e.g. "
-                f"{repeats[0]}). Nothing was written. To record a re-review, edit that row in "
-                f"{ledger}; a second row would count one pass twice.")
+                f"{len(repeats)} clip(s) already carry a sign-off by {annotator!r} of these very "
+                f"marks and classes (e.g. {repeats[0]}). Nothing was written. A second row would "
+                "count one pass twice.")
+        resigned = tuple(k for k in keys if k in set(own["clip_key"]))
+        led = led.drop(index=own.index)
         prior = led[led["clip_key"].isin(keys)]
         clash = prior[(prior["convention_version"] != stamp.version)
                       | (prior["convention_sha256"] != stamp.sha256)]
@@ -412,7 +558,9 @@ def sign_off(ledger: str | Path, annotator: str, clip_keys: Sequence[str], *,
         new = pd.DataFrame([{"clip_key": k, "annotator": annotator,
                              "classes": CLASS_SEPARATOR.join(chosen), "reviewed_utc": when,
                              "convention_version": stamp.version,
-                             "convention_sha256": stamp.sha256}
+                             "convention_sha256": stamp.sha256, ANNOTATION_SHA256: sha[k],
+                             CLIP_SHA256: audio[k], SAMPLERATE: str(rate[k]),
+                             N_SAMPLES: "" if samples[k] is None else str(samples[k])}
                             for k in keys], columns=list(REVIEW_COLUMNS), dtype=str)
         extra = [c for c in led.columns if c not in REVIEW_COLUMNS]
         out = (pd.concat([led, new], ignore_index=True) if len(led) else new.assign(
@@ -425,19 +573,34 @@ def sign_off(ledger: str | Path, annotator: str, clip_keys: Sequence[str], *,
             _check(_parse(buf, str(ledger)), str(ledger), schema, roster, required)
         except ValueError as exc:
             raise SignOffRefused(f"{exc} Nothing was written.") from exc
-        atomic_csv(out, ledger)
+        emptied = tuple(k for k in keys if checked[k] is None)
+        written: list[Path] = []
+        try:
+            for k in emptied:
+                annotator_dir.mkdir(parents=True, exist_ok=True)
+                atomic_bytes(empty, annotation_path(annotator_dir, k))
+                written.append(annotation_path(annotator_dir, k))
+            atomic_csv(out, ledger)
+        except BaseException:
+            for f in written:
+                f.unlink(missing_ok=True)
+            raise
 
     in_queue = out[out["clip_key"].isin(set(queue))]
     signed_mine = set(in_queue.loc[in_queue["annotator"] == annotator, "clip_key"])
     return SignOff(path=ledger, rows=new, created=created,
                    n_mine=sum(1 for k in mine_assigned if k in signed_mine),
                    n_assigned=len(mine_assigned), n_any=int(in_queue["clip_key"].nunique()),
-                   n_queue=len(queue), n_double=count_double_annotated(in_queue, person_of))
+                   n_queue=len(queue), n_double=count_double_annotated(in_queue, person_of),
+                   emptied=emptied, resigned=resigned)
 
 
 def sign_off_from_config(cfg: Config, ledger: str | Path, annotator: str,
                          clip_keys: Sequence[str], *, queue_path: str | Path,
                          clip_set: Iterable[str], annotator_dir: str | Path, clip_rate: PerClip,
+                         clip_samples: PerClip | None = None,
+                         clip_sha256: PerClipText | None = None,
+                         expected_sha256: Mapping[str, str | None] | None = None,
                          classes: Iterable[str] | str | None = None,
                          convention_version: str | None = None,
                          utc: datetime | None = None) -> SignOff:
@@ -456,6 +619,7 @@ def sign_off_from_config(cfg: Config, ledger: str | Path, annotator: str,
                     queue_keys=queue, assigned=assigned, annotator_dir=annotator_dir,
                     clip_rate=clip_rate, duplicate_warn_ms=cfg["marking"]["duplicate_warn_ms"],
                     clip_channels=None if n is None else (lambda _k: n),
-                    classes=classes, convention_version=convention_version,
-                    convention_path=conv_path, version_pattern=pattern,
-                    person_of=a["person_of"], utc=utc)
+                    clip_samples=clip_samples, clip_sha256=clip_sha256,
+                    expected_sha256=expected_sha256, classes=classes,
+                    convention_version=convention_version, convention_path=conv_path,
+                    version_pattern=pattern, person_of=a["person_of"], utc=utc)

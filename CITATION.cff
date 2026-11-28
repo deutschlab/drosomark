@@ -8,9 +8,10 @@ authors:
     given-names: Osnat
 repository-code: "https://github.com/deutschlab/drosomark"
 abstract: >-
-  Hand-marking and proposal-review tools for multichannel insect song recordings, with a
-  spot-check that puts an exact upper bound on the share of reviewed clips that are wrong, and a
-  versioned marking protocol.
+  Hand-marking and proposal-review tools for multichannel Drosophila song recordings, with a
+  versioned marking protocol and a spot-check of reviewed clips. The spot-check calls a group of
+  clips clean only by a rule that, if the true share of wrong clips were at or above the set
+  tolerance, would call it clean with probability at most the set risk.
 keywords:
   - Drosophila
   - courtship song

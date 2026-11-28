@@ -273,7 +273,7 @@ def test_mark_without_streamlit_says_how_to_install_it(capsys, project, launched
                         lambda name, *a: None if name == "streamlit" else real(name, *a))
     code, out, err = run(capsys, "mark", "--dir", project, "--annotator", "a1")
     assert code == 1 and out == "" and launched == []
-    assert 'pip install "drosomark[app]"' in err and "Traceback" not in err
+    assert cli.APP_EXTRA in err and "Traceback" not in err
 
 
 def test_mark_without_the_app_file_is_refused(capsys, project, launched, monkeypatch, tmp_path):
@@ -414,9 +414,25 @@ def test_an_empty_stray_beside_an_empty_file_is_not_a_lost_pass(capsys, project)
     assert run(capsys, "sign-off", "--dir", project, "--annotator", "a1", "ka")[0] == 0
 
 
-def test_a_missing_annotation_file_is_refused(capsys, project):
-    (project / "annotations" / "a1" / "kb_annotations.csv").unlink()
-    refused(capsys, project, "--annotator", "a1", "ka", "kb", match="no annotation file for kb")
+def test_a_clip_with_no_marks_file_signs_off_as_examined_and_empty(capsys, project):
+    f = project / "annotations" / "a1" / "kb_annotations.csv"
+    f.unlink()
+    code, out, err = run(capsys, "sign-off", "--dir", project, "--annotator", "a1", "ka", "kb")
+    assert code == 0, err
+    assert "1 clip(s) had no marks file (kb); an empty one was written" in out
+    assert f.read_text() == HEADER and sorted(ledger_rows(project)["clip_key"]) == ["ka", "kb"]
+
+
+def test_a_mark_outside_the_clip_is_refused_at_sign_off(capsys, project):
+    marks(project, "ka", "pulse,1.0,1.0,0\n")          # the clips are one second long
+    refused(capsys, project, "--annotator", "a1", "ka", match="outside the clip")
+    marks(project, "ka", "pulse,0.9999,0.9999,0\n")      # the clip's last sample
+    assert run(capsys, "sign-off", "--dir", project, "--annotator", "a1", "ka")[0] == 0
+
+
+def test_a_mark_off_the_sample_grid_is_refused_at_sign_off(capsys, project):
+    marks(project, "ka", "pulse,0.10005,0.10005,0\n")
+    refused(capsys, project, "--annotator", "a1", "ka", match="not on the sample grid")
 
 
 def test_an_unreadable_annotation_file_is_refused(capsys, project):
@@ -733,7 +749,9 @@ def test_the_shell_launchers_find_python_and_the_annotator(tmp_path, name):
     other.chmod(0o755)
     out = subprocess.run(["bash", str(d / name)], env={**env, "DROSOMARK_PYTHON": str(other)},
                          capture_output=True, text=True, input="\n", check=False)
-    assert out.returncode == 1 and 'pip install "drosomark[app]"' in out.stderr
+    # The launcher says the command of cli.APP_EXTRA, without its "in the drosomark folder".
+    command = cli.APP_EXTRA.split(" in the ")[0]
+    assert out.returncode == 1 and command in out.stderr
 
 
 def test_the_launchers_share_one_header_and_the_bat_uses_crlf():
@@ -794,13 +812,18 @@ def test_ctrl_c_in_any_command_exits_130_without_a_traceback(capsys, monkeypatch
     assert code == 130 and "Traceback" not in err and "stopped" in err
 
 
-def test_mark_without_matplotlib_says_how_to_install_it(capsys, project, launched, monkeypatch):
+def test_mark_starts_without_matplotlib(capsys, project, launched, monkeypatch):
     real = cli.importlib.util.find_spec
     monkeypatch.setattr(cli.importlib.util, "find_spec",
                         lambda name, *a: None if name == "matplotlib" else real(name, *a))
     code, _, err = run(capsys, "mark", "--dir", project, "--annotator", "a1")
-    assert code == 1 and launched == []
-    assert "matplotlib" in err and 'pip install "drosomark[app]"' in err
+    assert code == 0 and len(launched) == 1, err
+
+
+def test_no_source_file_imports_matplotlib():
+    src = Path(cli.__file__).resolve().parent
+    users = [p.name for p in src.rglob("*.py") if "matplotlib" in p.read_text(encoding="utf-8")]
+    assert not users, users
 
 
 def test_a_relative_config_is_resolved_from_the_current_folder(capsys, tmp_path, monkeypatch):

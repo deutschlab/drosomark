@@ -41,7 +41,7 @@ else
 fi
 
 "${run[@]}" -c "import drosomark" 2>/dev/null \
-    || fail "drosomark is not installed for ${run[*]}. Install it with: pip install \"drosomark[app]\""
+    || fail "drosomark is not installed for ${run[*]}. Install it from the drosomark folder with: python -m pip install \".[app]\""
 
 id=""
 if [ -f "$dir/ANNOTATOR.txt" ]; then

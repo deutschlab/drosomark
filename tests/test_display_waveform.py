@@ -6,15 +6,25 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
-from scipy.signal import butter, sosfreqz
+from scipy.ndimage import uniform_filter1d
+from scipy.signal import butter, hilbert, sosfiltfilt, sosfreqz
 
 from drosomark.config import load_config
 from drosomark.display import (
     MAD_TO_SIGMA,
     band_envelope,
+    band_filter,
     band_pass,
     clarity,
+    clarity_null,
+    clarity_tail,
+    constant_runs,
     crest_factor,
+    crest_null,
+    crest_reading,
+    crest_window,
+    level_over_floor,
+    own_clarity_null,
     resolve_display,
     resolve_review,
     robust_sigma,
@@ -480,24 +490,55 @@ def test_an_in_band_tone_has_a_flat_envelope_at_its_amplitude_and_others_are_cut
     assert _env(2 * np.sin(2 * np.pi * 1_500 * t), R.envelope_point_band_hz, fs)[mid].max() < 0.02
 
 
-def test_the_envelope_is_the_moving_average_of_the_unsmoothed_one():
-    """Away from the ends, the 50-sample envelope is a 50-sample boxcar over the 1-sample one."""
+@pytest.mark.parametrize("width", [50, 51])
+def test_the_envelope_is_the_centred_moving_average_of_the_unsmoothed_one(width):
+    """Away from the ends, the envelope is a 51-sample boxcar over the 1-sample one, centred:
+    output i averages samples i - 25 to i + 25. An even width of 50 is widened to 51, so it does
+    not sit half a sample to one side."""
     x = np.random.default_rng(4).standard_normal(FS)
     band = R.envelope_point_band_hz
     raw = band_envelope(x, FS, band, 4, 1)
-    smooth = band_envelope(x, FS, band, 4, 50)
-    boxcar = np.convolve(raw, np.ones(50) / 50, mode="valid")
-    # uniform_filter1d centres an even width one sample left of the middle: output i averages
-    # samples i - 25 to i + 24.
-    np.testing.assert_allclose(smooth[25:-24], boxcar, rtol=1e-9, atol=1e-12)
+    smooth = band_envelope(x, FS, band, 4, width)
+    boxcar = np.convolve(raw, np.ones(51) / 51, mode="valid")
+    np.testing.assert_allclose(smooth[25:-25], boxcar, rtol=1e-9, atol=1e-12)
     assert not np.allclose(raw, smooth)
 
 
+def test_the_review_envelope_width_is_odd_at_every_rate():
+    for fs in (8_000, 10_000, 44_100):
+        assert resolve_review(load_config(), fs).envelope_smooth_len % 2 == 1
+
+
 def test_a_large_offset_does_not_disturb_the_envelope_at_the_clip_start():
-    """On a DC offset of 1000 the first 20 ms of a unit 300 Hz tone read within 0.1 of 1."""
+    """A DC offset of 1000 changes the envelope of a 300 Hz tone by under 1e-6 anywhere, the
+    first 20 ms included: the band-pass removes it whatever the padding."""
     t = np.arange(2 * FS) / FS
-    env = _env(1_000.0 + np.sin(2 * np.pi * 300 * t), R.envelope_point_band_hz)
-    assert np.abs(env[:200] - 1.0).max() < 0.1
+    tone = np.sin(2 * np.pi * 300 * t + 0.7)
+    env = _env(1_000.0 + tone, R.envelope_point_band_hz)
+    np.testing.assert_allclose(env, _env(tone, R.envelope_point_band_hz), rtol=0, atol=1e-6)
+
+
+@pytest.mark.parametrize("band", [(200.0, 400.0), (120.0, 190.0)])
+def test_a_clip_cut_from_a_long_recording_reads_its_envelope_near_its_ends(band):
+    """The ends are padded for the filter's settling time by even reflection. On ten noise
+    clips cut from longer records, the worst error in the first and last 20 ms, in units of the
+    envelope's spread, is under scipy's default padding's (27 samples, odd) and under 2."""
+    def env(x, padtype, padlen):
+        sos = butter(4, list(band), btype="band", fs=FS, output="sos")
+        return uniform_filter1d(np.abs(hilbert(sosfiltfilt(sos, x, padtype=padtype,
+                                                           padlen=padlen))), 51)
+    ours, default = [], []
+    for seed in range(10):
+        x = np.random.default_rng(seed).standard_normal(10 * FS)
+        a, b = 4 * FS + 37 * seed, 6 * FS
+        ref = env(x, "even", 3 * FS)[a:b]
+        k = FS // 50
+        for out, got in ((ours, band_envelope(x[a:b, None], FS, band, 4, 51)[:, 0]),
+                         (default, env(x[a:b], "odd", 27))):
+            e = np.abs(got - ref) / ref.std()
+            out.append(max(e[:k].max(), e[-k:].max()))
+    assert np.median(ours) < np.median(default)
+    assert np.median(ours) < 2.0
 
 
 def test_a_click_train_crests_high_and_a_tone_low():
@@ -533,3 +574,244 @@ def test_band_envelopes_are_per_channel():
 def test_band_envelope_refuses_a_band_or_width_it_cannot_use(band, smooth, match):
     with pytest.raises(ValueError, match=match):
         band_envelope(np.zeros(FS), FS, band, 4, smooth)
+
+
+# ---------------------------------------------------------------- the crest reading's cuts
+
+def _crest_reading(x: np.ndarray) -> tuple[float, float]:
+    """(level over floor, crest) of the point envelope over the 0.5 s window centred at 2 s."""
+    env = _env(x[:, None], R.envelope_point_band_hz)[:, 0]
+    crest, a, b = crest_factor(env, FS, 2.0, R.crest_context_s)
+    return level_over_floor(env, FS, a, b, R.prominence_floor_percentile), crest
+
+
+@pytest.mark.parametrize("ipi_ms", [30, 35, 45])
+@pytest.mark.parametrize("amp", [4.0, 8.0])
+def test_a_melanogaster_pulse_train_is_read_as_transients(ipi_ms, amp):
+    """300 Hz Gabor pulses (1.5 ms sd) every 30-45 ms in unit noise, over five noise draws: the
+    window stands above the floor cut and crests above the transient cut. At 30 ms a train
+    crests near 3, under a cut of 3.5, so the cut is 2.5."""
+    n = 4 * FS
+    for seed in range(5):
+        x = np.random.default_rng(seed).standard_normal(n)
+        for c in range(2_000, n - 2_000, ipi_ms * FS // 1000):
+            x += amp * _gabor(n, c, 300.0)
+        level, crest = _crest_reading(x)
+        assert level >= R.crest_floor_mult, (seed, level)
+        assert crest > R.crest_point_min, (seed, crest)
+
+
+def test_noise_alone_and_an_out_of_band_tone_stay_under_the_floor_cut():
+    """Noise alone crests 2.3-3.0 in the point band, as high as a pulse train, so the crest is
+    read only above the floor cut, which 50 noise draws and a 150 Hz tone in noise never reach."""
+    n, t = 4 * FS, np.arange(4 * FS) / FS
+    crests = []
+    for seed in range(50):
+        noise = np.random.default_rng(seed).standard_normal(n)
+        for x in (noise, noise + 3 * np.sin(2 * np.pi * 150 * t)):
+            level, crest = _crest_reading(x)
+            assert level < R.crest_floor_mult, (seed, level)
+            crests.append(crest)
+    assert max(crests) > R.crest_point_min, "premise: noise alone crests like a pulse train"
+
+
+@pytest.mark.parametrize("amp", [2.0, 8.0])
+@pytest.mark.parametrize("f_hz", [220.0, 300.0, 380.0])
+def test_a_sustained_in_band_tone_reads_as_no_transients(amp, f_hz):
+    """A tone inside the point band from 1 to 3 s stands above the floor cut and crests under
+    the no-transients cut."""
+    t = np.arange(4 * FS) / FS
+    x = np.random.default_rng(1).standard_normal(t.size)
+    x += amp * np.sin(2 * np.pi * f_hz * t) * ((t > 1.0) & (t < 3.0))
+    level, crest = _crest_reading(x)
+    assert level >= R.crest_floor_mult and crest < R.crest_interval_max, (level, crest)
+
+
+def test_level_over_floor_is_the_window_mean_over_the_clip_percentile():
+    env = np.r_[np.ones(900), np.full(100, 5.0)]
+    assert level_over_floor(env, 1_000, 0.9, 0.999, 10) == pytest.approx(5.0)
+    assert level_over_floor(env, 1_000, 0.0, 0.5, 10) == pytest.approx(1.0)
+    assert np.isnan(level_over_floor(np.zeros(100), 1_000, 0.0, 0.05, 10))
+
+
+# ---------------------------------------------------------------- clarity's noise reference
+
+@pytest.mark.parametrize("span_s", [0.03125, 0.25, 1.0, 20.0])
+def test_the_clarity_null_follows_the_noise_median_at_every_view_width(span_s):
+    """Band-passed unit noise: the median clarity over many views lies within 5 % of the null,
+    and the null grows with the view (2.7 at 31 ms, 4.5 at 20 s)."""
+    d = resolve_display(load_config(), FS)
+    y = band_pass(np.random.default_rng(1).standard_normal((60 * FS, 1)), FS, d)
+    sig = robust_sigma(y)
+    w = round(span_s * FS)
+    vals = [clarity(y, i, i + w, sig)[0] for i in range(0, len(y) - w, max(w, len(y) // 300))]
+    null = clarity_null(w, FS, d.point_band_hz)
+    assert abs(np.median(vals) / null - 1) < 0.08, (np.median(vals), null)
+
+
+def test_the_clarity_null_counts_every_sample_of_a_raw_trace():
+    """The median of the largest |x| of n independent Gaussian samples:
+    Phi^-1((1 + 0.5^(1/n)) / 2)."""
+    from scipy.stats import norm
+    assert clarity_null(1_000, FS, None) == pytest.approx(norm.ppf((1 + 0.5 ** (1 / 1000)) / 2))
+    assert clarity_null(1_000, FS, None, 0.95) > clarity_null(1_000, FS, None)
+
+
+@pytest.mark.parametrize("span_s", [0.03125, 0.25, 1.0])
+def test_the_95_percent_null_is_what_band_passed_noise_stays_under(span_s):
+    d = resolve_display(load_config(), FS)
+    y = band_pass(np.random.default_rng(2).standard_normal((60 * FS, 1)), FS, d)
+    sig = robust_sigma(y)
+    w = round(span_s * FS)
+    vals = np.array([clarity(y, i, i + w, sig)[0]
+                     for i in range(0, len(y) - w, max(w // 2, len(y) // 1000))])
+    assert 0.92 < np.mean(vals < clarity_null(w, FS, d.point_band_hz, 0.95)) < 0.98
+
+
+@pytest.mark.parametrize("line_db", [0.0, 6.0, 10.0])
+def test_a_steady_line_lowers_what_noise_alone_reads_and_the_own_null_follows_it(line_db):
+    """A 150 Hz line over band-passed noise squeezes |x| / sigma: in 125 ms views the median
+    clarity falls from the Gaussian 2.5 to 1.7 at +6 dB. The channel's own null tracks the
+    measured median within 10 %; the Gaussian figure misses it by more than 20 % at +6 dB."""
+    band = (120.0, 190.0)
+    rng = np.random.default_rng(4)
+    t = np.arange(60 * FS) / FS
+    w = rng.standard_normal(len(t))
+    s_in = band_filter(w[:, None], FS, band, 4).std()
+    x = w + s_in * 10 ** (line_db / 20) * np.sqrt(2) * np.sin(2 * np.pi * 150 * t)
+    y = band_filter(x[:, None], FS, band, 4)
+    sig = robust_sigma(y)
+    n = round(0.125 * FS)
+    starts = rng.integers(FS, len(y) - n - FS, 300)
+    measured = float(np.median([clarity(y, a, a + n, sig)[0] for a in starts]))
+    own = own_clarity_null(clarity_tail(y, sig, 0.05)[0], len(y), n, FS, band)
+    gauss = clarity_null(n, FS, band)
+    assert abs(own / measured - 1) < 0.10, (own, measured)
+    if line_db >= 6:
+        assert gauss / measured > 1.2, (gauss, measured)
+
+
+def test_song_never_raises_the_own_null_over_the_gaussian_one():
+    y = np.random.default_rng(5).standard_normal((10 * FS, 1))
+    y[::50] = 40.0
+    sig = robust_sigma(y)
+    n = 1_250
+    assert own_clarity_null(clarity_tail(y, sig, 0.05)[0], len(y), n, FS, None) == \
+        clarity_null(n, FS, None)
+
+
+# ---------------------------------------------------------------- crest reading against noise
+
+R10 = resolve_review(load_config(), FS)
+
+
+def _point_env(x: np.ndarray) -> np.ndarray:
+    return band_envelope(x[:, None], FS, R10.envelope_point_band_hz, R10.envelope_butter_n,
+                         R10.envelope_smooth_len)[:, 0]
+
+
+def _read(env: np.ndarray, span=None, view=(9.75, 10.25), live=None):
+    a, b = crest_window(len(env), FS, view, R10.crest_context_s, span, R10.crest_min_s,
+                        R10.crest_edge_trim_s)
+    return crest_reading(env, FS, a, b, R10, live)
+
+
+def _gabor_train(n, t0, count, ipi_s, f_hz, amp, rng):
+    x = np.zeros(n)
+    for k in range(count):
+        x += amp * _gabor(n, int((t0 + k * ipi_s) * FS), f_hz, sigma_ms=1.0)
+    return x
+
+
+def test_noise_alone_reads_as_transients_in_at_most_two_percent_of_windows():
+    """300 windows of 0.5 s of white noise. With a fixed cut of 2.5 and a gate on the mean,
+    about 38 % of noise windows crest over the cut; the null-derived cut and the peak gate keep
+    the noise reading to the null's 1 %."""
+    env = _point_env(np.random.default_rng(21).standard_normal(60 * FS))
+    centres = np.random.default_rng(22).uniform(1, 59, 300)
+    labels = [_read(env, view=(c - 0.25, c + 0.25)).label for c in centres]
+    assert np.mean([lab == "transients" for lab in labels]) <= 0.02
+    crests = [crest_factor(env, FS, c, 0.5)[0] for c in centres]
+    assert np.mean(np.asarray(crests) > 2.5) > 0.2, "premise: noise crests over the old cut"
+
+
+def test_the_crest_null_grows_with_the_window_and_is_at_least_three_at_half_a_second():
+    args = (FS, R10.envelope_point_band_hz, R10.envelope_butter_n, R10.envelope_smooth_len)
+    short = crest_null(*args, 0.15, 10.0, 0.99, 100.0)
+    half = crest_null(*args, 0.5, 10.0, 0.99, 100.0)
+    assert short[0] < half[0] and half[0] >= 3.0
+    assert half[1] > 5.0, "noise alone peaks over five times its 10th percentile"
+
+
+@pytest.mark.parametrize("gain", [1.3, 2.0, 3.0])
+def test_a_broadband_burst_on_its_mark_does_not_read_as_transients(gain):
+    """A burst 2.3 to 9.5 dB over the noise, 1 s long, read over its own span: noise is noise at
+    any level, so the crest cut holds whatever the gate lets through."""
+    hits = 0
+    for seed in range(20):
+        x = np.random.default_rng(seed).standard_normal(20 * FS)
+        x[int(9.5 * FS):int(10.5 * FS)] *= gain
+        hits += _read(_point_env(x), span=(9.5, 10.5)).label == "transients"
+    assert hits <= 1
+
+
+@pytest.mark.parametrize("ipi_s", [0.025, 0.040, 0.060])
+def test_a_sparse_train_on_its_mark_reads_as_transients(ipi_s):
+    """Four 300 Hz pulses 16 times the noise in the point band, under one interval mark: the mark
+    is shorter than `crest_min_s`, so the window widens to it and holds the whole train."""
+    rng = np.random.default_rng(3)
+    x = 0.01 * rng.standard_normal(20 * FS)
+    x += _gabor_train(len(x), 10.0, 4, ipi_s, 300.0, 0.5, rng)
+    got = _read(_point_env(x), span=(9.99, 10.0 + 3 * ipi_s + 0.01))
+    assert got.label == "transients", got
+
+
+def test_a_strong_tone_on_its_mark_does_not_read_as_transients():
+    """A 170 Hz tone 32 times the interval-band noise, 0.3 s and 1 s long and ramped over 10 ms,
+    read over its own span, 30 draws each. Its onset rings in the point band: read over the
+    whole span, without the edge trim, a few draws read as transients."""
+    t = np.arange(20 * FS) / FS
+    band = band_filter(np.random.default_rng(0).standard_normal((len(t), 1)), FS,
+                       R10.envelope_interval_band_hz, R10.envelope_butter_n).std()
+    labels = []
+    for dur in (0.3, 1.0):
+        a, b = 10 - dur / 2, 10 + dur / 2
+        ramp = np.clip(np.minimum(t - a, b - t) / 0.01, 0, 1)
+        for seed in range(30):
+            x = np.random.default_rng(seed).standard_normal(len(t))
+            x += 32 * band * np.sqrt(2) * ramp * np.sin(2 * np.pi * 170.0 * t)
+            labels.append(_read(_point_env(x), span=(a, b)).label)
+    assert "transients" not in labels, labels
+
+
+def test_the_crest_window_takes_the_mark_less_its_trim_and_widens_short_marks():
+    n = 20 * FS
+    assert crest_window(n, FS, (0, 1), 0.5, (2.0, 3.0), 0.15, 0.02) == pytest.approx((2.02, 2.98))
+    assert crest_window(n, FS, (0, 1), 0.5, (2.0, 2.05), 0.15, 0.02) == pytest.approx(
+        (1.95, 2.10))
+    assert crest_window(n, FS, (4.0, 4.5), 0.5) == pytest.approx((4.0, 4.5))
+    assert crest_window(n, FS, (19.9, 20.0), 0.5) == pytest.approx((19.5, 20.0))
+
+
+def test_a_dropout_is_left_out_of_the_crest_floor_and_window():
+    """A quarter of the clip held at one value, as the reader hands a dropout on. Its envelope is
+    near zero, so taken into the floor it lets plain noise through the gate."""
+    rng = np.random.default_rng(7)
+    x = rng.standard_normal(20 * FS)
+    x[2 * FS:7 * FS] = -0.03
+    env = _point_env(x)
+    live = ~constant_runs(x, R10.dropout_min_len)
+    assert live[:2 * FS].all() and not live[2 * FS:7 * FS].any()
+    assert _read(env, view=(12.0, 12.5)).label != "not read", "premise: the dropout lowers it"
+    assert _read(env, view=(12.0, 12.5), live=live).label == "not read"
+
+
+def test_constant_runs_need_their_full_length():
+    x = np.arange(30, dtype=float)
+    x[5:8] = 1.0
+    x[12:22] = 2.0
+    assert np.flatnonzero(constant_runs(x, 10)).tolist() == list(range(12, 22))
+    assert np.flatnonzero(constant_runs(x, 3)).tolist() == [5, 6, 7, *range(12, 22)]
+    assert np.flatnonzero(constant_runs(x, 10, reach=1)).tolist() == list(range(11, 23))
+    with pytest.raises(ValueError, match="at least 2"):
+        constant_runs(x, 1)

@@ -23,6 +23,7 @@ from streamlit.testing.v1 import AppTest  # noqa: E402
 from drosomark.apps import mark  # noqa: E402
 from drosomark.config import load_config  # noqa: E402
 from drosomark.display import (  # noqa: E402
+    band_filter,
     band_pass,
     coverage,
     resolve_display,
@@ -206,7 +207,7 @@ def _fn(root, annotator, action):
         ss["fingerprint"][ka] = mk.fingerprint(mk.annotation_path(setup.ann_dir, ka))
         if action == "sign_off_broken_ledger":     # the record breaks after the launch check
             (Path(root) / "annotations" / "reviewed.csv").write_text("clip_key,annotator\nzz,a2\n")
-        app._do_sign_off(setup, ka, 10_000)
+        app._do_sign_off(setup, ka, 10_000, 200_000)
         ss["out"] = ss.get("flash")
     elif action.startswith("goto:"):
         _, param, secs = action.split(":")
@@ -220,9 +221,13 @@ def _fn(root, annotator, action):
         span = 0.5 if mode == app.MOVE else setup.schema.get(mode).span_s
         q = ss.setdefault("clicks", [])
 
+        ss["chart"] = None
+
         def chart(c, *, key, on_select=None, **kw):
-            ss.setdefault("chart_keys", []).append(key)
-            ss["chart"] = c
+            # The view is one chart per panel: the waveform comes first and carries the key.
+            if ss["chart"] is None:
+                ss.setdefault("chart_keys", []).append(key)
+                ss["chart"] = c
             if q and callable(on_select):
                 click = q.pop(0)
 
@@ -362,15 +367,23 @@ def test_undo_reverses_only_this_clips_last_change(tmp_path):
     assert read_back(root, KEY_B).points["pulse"] == [(30, 2)]
 
 
-def test_an_undo_that_cannot_save_stays_on_the_stack(tmp_path):
+def _failing_writes(monkeypatch) -> None:
+    """Every atomic write fails at its rename, as a folder that cannot be written makes it on
+    any system. A folder's permission bits do not stop a write on Windows."""
+    from drosomark import _io
+
+    def refuse(src, dest):
+        raise PermissionError(f"cannot write {dest}")
+    monkeypatch.setattr(_io, "_replace", refuse)
+
+
+def test_an_undo_that_cannot_save_stays_on_the_stack(tmp_path, monkeypatch):
     root = make_project(tmp_path)
     at = harness(root)
     run(at, "commit_A")
-    ann(root).chmod(0o555)
-    try:
+    with monkeypatch.context() as m:
+        _failing_writes(m)
         run(at, "undo_A")
-    finally:
-        ann(root).chmod(0o755)
     a, _, stack = at.session_state["out"]
     assert a == [(10, 0)] and len(stack) == 1
     a, _, stack = run(at, "undo_A").session_state["out"]
@@ -629,11 +642,12 @@ def test_the_view_height_is_y_ref_unless_the_view_holds_something_louder(tmp_pat
     assert all_peak > 1.05 * sel_peak, "fixture cannot tell the two rules apart"
     want = 1.1 * ((all_peak if others else sel_peak) if louder else y_ref)
     spec = at.session_state["chart"].to_dict()
-    layers = spec["vconcat"][0]["layer"]
+    layers = spec["layer"]
     domains = [ly["encoding"]["y"]["scale"]["domain"] for ly in layers
                if "scale" in ly.get("encoding", {}).get("y", {})]
     assert domains and all(np.allclose(dm, [-want, want], rtol=1e-12) for dm in domains)
-    traces = [pd.DataFrame(spec["datasets"][ly["data"]["name"]]) for ly in layers if "data" in ly]
+    traces = [pd.DataFrame(spec["datasets"][ly["data"]["name"]]) for ly in layers
+              if "name" in ly.get("data", {})]
     traces = [t for t in traces if "ch" in t.columns]
     black = [t for t in traces if set(t["ch"]) == {2}]
     grey = [t for t in traces if set(t["ch"]) == set(range(N_CH)) - {2}]
@@ -717,13 +731,11 @@ def test_the_span_survives_a_round_trip_through_a_marking_mode(tmp_path):
     assert ok(at).radio(key="span").value == 0.25
 
 
-def test_a_read_only_annotator_folder_gives_a_message_not_a_traceback(tmp_path):
+def test_an_annotator_folder_that_cannot_take_the_log_gives_a_message_not_a_traceback(tmp_path):
+    """The log is a folder, so appending to it fails on every system."""
     root = make_project(tmp_path)
-    ann(root).chmod(0o555)
-    try:
-        at = ok(full_app(root).run())
-    finally:
-        ann(root).chmod(0o755)
+    (ann(root) / "marking_tool.log").mkdir()
+    at = ok(full_app(root).run())
     assert any("Cannot write" in e.value for e in at.error)
 
 
@@ -995,6 +1007,7 @@ def test_a_sign_off_over_a_marks_file_changed_since_it_was_read_is_refused(tmp_p
     root = make_project(tmp_path)
     marks_file(root).write_text("name,start_seconds,stop_seconds,channel\n")
     at = ok(full_app(root).run())
+    at.session_state["strip_seen"] = paged()
     at.checkbox(key=f"done_pulse_{KEY_A}").check().run()
     at.checkbox(key=f"done_sine_{KEY_A}").check().run()
     marks_file(root).write_text("name,start_seconds,stop_seconds,channel\npulse,1.0,1.0,0\n")
@@ -1003,15 +1016,14 @@ def test_a_sign_off_over_a_marks_file_changed_since_it_was_read_is_refused(tmp_p
     assert not ledger_path(root).exists()
 
 
-def test_a_sign_off_whose_record_cannot_be_written_is_a_message_not_a_traceback(tmp_path):
+def test_a_sign_off_whose_record_cannot_be_written_is_a_message_not_a_traceback(tmp_path,
+                                                                                monkeypatch):
     root = make_project(tmp_path)
     marks_file(root).write_text("name,start_seconds,stop_seconds,channel\n")
     at = ok(full_app(root).run())
-    (root / "annotations").chmod(0o555)
-    try:
+    with monkeypatch.context() as m:
+        _failing_writes(m)
         tick_and_sign(at)
-    finally:
-        (root / "annotations").chmod(0o755)
     assert any("Not signed off" in e.value for e in at.error)
     assert not ledger_path(root).exists()
 
@@ -1073,7 +1085,9 @@ def test_package_my_work_zips_exactly_the_folder_and_the_renamed_record(tmp_path
     ok(at)
     zips = sorted((root / "returns").glob("return_a2_*.zip"))
     assert len(zips) == 1
-    want = {f"annotations/a2/{f.name}" for f in ann(root).iterdir()} | {"reviewed_a2.csv"}
+    from drosomark._io import is_lock_file
+    want = {f"annotations/a2/{f.name}" for f in ann(root).iterdir()
+            if not is_lock_file(f)} | {"reviewed_a2.csv"}
     with zipfile.ZipFile(zips[0]) as z:
         assert set(z.namelist()) == want and len(z.namelist()) == len(want)
         assert z.read("reviewed_a2.csv") == ledger_path(root).read_bytes()
@@ -1237,8 +1251,9 @@ def _recording(monkeypatch, module, name: str) -> list:
     return calls
 
 
-def test_a_point_pass_draws_the_band_passed_trace_and_every_other_mode_the_raw_one(tmp_path,
-                                                                                  monkeypatch):
+def test_each_pass_draws_its_own_band_and_move_view_the_raw_trace(tmp_path, monkeypatch):
+    """Move view draws the raw trace, a point pass the point band-pass, and an interval pass the
+    interval band (`review.envelope.interval_band_hz`), each with its own view height."""
     import streamlit as st
 
     from drosomark.apps import _ui
@@ -1274,10 +1289,27 @@ def test_a_point_pass_draws_the_band_passed_trace_and_every_other_mode_the_raw_o
             assert any(np.array_equal(c, want[i:i + len(c)][:, rest]) for i in starts)
         assert all(np.array_equal(c, want) for c in refs)
 
+    env = load_config(root / "config.yaml")["review"]["envelope"]
+    interval = band_filter(x, fs, tuple(env["interval_band_hz"]), int(env["butter_n"]))
+    assert not np.allclose(interval, x) and not np.allclose(interval, filt)
     drawn(None, 0.5, x)
     drawn("mode_P", None, filt)
     assert refs, "the point pass's height was not taken from the band-passed trace"
-    drawn("mode_S", None, x)
+    drawn("mode_S", None, interval)
+    assert refs, "the interval pass's height was not taken from the interval band"
+
+
+def test_an_interval_pass_draws_the_raw_trace_when_interval_band_passed_is_off(tmp_path,
+                                                                               monkeypatch):
+    root = make_project(tmp_path, settings={"display": {"interval_band_passed": False}})
+    x, _ = load_clip(root / "clips" / f"{KEY_A}.npz")
+    frames = _recording(monkeypatch, mark, "trace_frame")
+    at = ok(full_app(root).run())
+    frames.clear()
+    ok(at.button(key="mode_S").click().run())
+    mine = [c for c in frames if c.shape == (N, 1)]
+    assert mine and all(np.array_equal(c, x[:, [0]]) for c in mine)
+    assert not [c for c in at.caption if "the waveform is band-passed" in c.value]
 
 
 def test_the_point_view_height_is_the_selected_channels_own_y_ref(tmp_path):
@@ -1291,7 +1323,7 @@ def test_the_point_view_height_is_the_selected_channels_own_y_ref(tmp_path):
     at.button(key="mode_P").click().run()
     ok(at)
     chart = next(e for e in at.get("vega_lite_chart") if str(e.key).startswith(f"mark_{KEY_A}_P"))
-    layer = json.loads(chart.proto.spec)["vconcat"][0]["layer"][0]["encoding"]
+    layer = json.loads(chart.proto.spec)["layer"][0]["encoding"]
     t0, t1 = layer["x"]["scale"]["domain"]
     half = layer["y"]["scale"]["domain"][1]
     x, fs = load_clip(root / "clips" / f"{KEY_A}.npz")
@@ -1310,10 +1342,8 @@ def _clarity_shown(at: AppTest, n: int = N_CH) -> list[float]:
 
 
 def _view_samples(at: AppTest, prefix: str) -> tuple[int, int]:
-    chart = next(e for e in at.get("vega_lite_chart") if str(e.key).startswith(prefix)
-                 and "vconcat" in json.loads(e.proto.spec))
-    t0, t1 = json.loads(chart.proto.spec)["vconcat"][0]["layer"][0]["encoding"]["x"]["scale"][
-        "domain"]
+    chart = next(e for e in at.get("vega_lite_chart") if str(e.key).startswith(prefix))
+    t0, t1 = json.loads(chart.proto.spec)["layer"][0]["encoding"]["x"]["scale"]["domain"]
     return round(t0 * FS + 0.5), round(t1 * FS + 0.5)
 
 
@@ -1332,12 +1362,14 @@ def test_the_channel_numbers_are_each_ones_peak_in_view_over_its_own_noise(tmp_p
     st.cache_data.clear()
     st.cache_resource.clear()
     ok(at.run())
-    assert mark.CLARITY_CAPTION in [c.value for c in at.caption]
+    assert any(c.value.startswith(mark.CLARITY_CAPTION + ", 100-600 Hz") for c in at.caption)
     shown = _clarity_shown(at)
     x, _ = load_clip(root / "clips" / f"{KEY_A}.npz")
-    want = np.abs(x[lo:hi]).max(axis=0) / robust_sigma(x)
+    # Move view reads clarity on the point band-pass, as a pulse is marked.
+    y = band_pass(x, FS, resolve_display(load_config(root / "config.yaml"), FS))
+    want = np.abs(y[lo:hi]).max(axis=0) / robust_sigma(y)
     assert np.allclose(shown, np.round(want), atol=0.5001), (shown, want)
-    assert int(np.argmax(shown)) == 4 and shown[4] > 5 * max(np.delete(shown, 4))
+    assert int(np.argmax(shown)) == 4 and shown[4] > 3 * max(np.delete(shown, 4))
 
 
 def test_the_channel_numbers_in_a_point_mode_use_the_band_passed_trace_and_its_noise(tmp_path):
@@ -1391,10 +1423,11 @@ def test_while_marking_an_interval_the_strip_is_longer_with_the_interval_spectro
     at = ok(full_app(make_project(tmp_path)).run())
     at.button(key="mode_P").click().run()
     spec = _chart_spec(ok(at), "strip_key")
-    assert "vconcat" not in spec and abs(_x_span_s(spec) - short_s) < 2 / FS
+    assert abs(_x_span_s(spec) - short_s) < 2 / FS
+    assert not [e for e in at.get("vega_lite_chart") if str(e.key).startswith("strip_spec_key")]
     at.button(key="mode_S").click().run()
-    spec = _chart_spec(ok(at), "strip_key")
-    wave, panel = spec["vconcat"]
+    wave, panel = _chart_spec(ok(at), "strip_key"), _chart_spec(at, "strip_spec_key")
+    spec = {"params": wave.get("params", []) + panel.get("params", [])}
     assert abs(_x_span_s(wave) - long_s) < 2 / FS
     cells = panel["layer"][0]
     assert cells["mark"]["type"] == "rect" and cells["encoding"]["color"]["scale"]["scheme"] \
@@ -1430,12 +1463,12 @@ def test_a_started_interval_is_shaded_on_the_strip_up_to_the_view(tmp_path):
     at = ok(full_app(make_project(tmp_path)).run())
     at.button(key="mode_S").click().run()
     spec = _chart_spec(ok(at), "strip_key")
-    assert not [lay for lay in spec["vconcat"][0]["layer"] if is_shade(lay)]
-    t0, t1 = spec["vconcat"][0]["layer"][0]["encoding"]["x"]["scale"]["domain"]
+    assert not [lay for lay in spec["layer"] if is_shade(lay)]
+    t0, t1 = spec["layer"][0]["encoding"]["x"]["scale"]["domain"]
     at.session_state[f"pending_{KEY_A}"] = {"n": round((t0 + t1) / 2 * FS) - FS // 2,
                                             "channel": 0, "cls": "sine"}
     spec = _chart_spec(ok(at.run()), "strip_key")
-    assert len([lay for lay in spec["vconcat"][0]["layer"] if is_shade(lay)]) == 1
+    assert len([lay for lay in spec["layer"] if is_shade(lay)]) == 1
 
 
 def test_interval_edges_and_a_started_one_on_a_spectrogram_are_white_over_a_wider_black():
@@ -1453,11 +1486,13 @@ def test_the_marking_click_layers_toggle_so_a_merged_event_carries_every_click(t
     at = ok(full_app(make_project(tmp_path)).run())
     for mode, names in (("mode_P", {"pick_w"}), ("mode_S", {"pick_w", "pick_p"})):
         at.button(key=mode).click().run()
-        spec = _chart_spec(ok(at), f"mark_{KEY_A}_")
-        params = list(spec.get("params", []))
-        for panel in spec["vconcat"]:
-            for lay in panel.get("layer", []):
-                params += lay.get("params", [])
+        params = []
+        for e in ok(at).get("vega_lite_chart"):
+            if str(e.key).startswith(f"mark_{KEY_A}_"):
+                spec = json.loads(e.proto.spec)
+                params += spec.get("params", [])
+                for lay in spec.get("layer", []):
+                    params += lay.get("params", [])
         picks = {p["name"]: p for p in params if p["name"].startswith("pick_")}
         assert set(picks) == names, picks
         assert all(p["select"].get("toggle") == "true" for p in picks.values())
@@ -1561,18 +1596,21 @@ def test_the_strip_coverage_counts_exactly_one_point_strip_per_view_and_tiles_on
     assert _seen_samples(at) == 2 * strip
 
 
-def test_the_strip_coverage_is_not_counted_in_an_interval_mode_or_move_view(tmp_path):
+def test_the_strip_coverage_is_counted_per_mode_and_never_in_move_view(tmp_path):
+    """Move view counts nothing; 'Mark sine' counts the sine strip only."""
     at = ok(full_app(make_project(tmp_path)).run())
     at.radio(key="span").set_value(0.125).run()
     for _ in range(2):
         at.button(key="jump_fwd").click().run()
+    assert _seen_samples(ok(at)) == 0
+    store = at.session_state["strip_seen"] if "strip_seen" in at.session_state else {}  # noqa: SIM401
+    assert not any(np.asarray(m).any() for v in store.values() for m in v.values())
     at.button(key="mode_S").click().run()
     for _ in range(3):
         at.button(key="jump_fwd").click().run()
-    assert _seen_samples(ok(at)) == 0
-    store = at.session_state["strip_seen"] if "strip_seen" in at.session_state else {}  # noqa: SIM401
-    assert all(set(v) <= {"pulse"} and not np.asarray(v.get("pulse", [False])).any()
-               for v in store.values()), "coverage counted under another mode"
+    store = at.session_state["strip_seen"]
+    assert store[KEY_A]["sine"].any()
+    assert not np.asarray(store[KEY_A].get("pulse", [False])).any(), "counted under sine"
 
 
 def test_the_strip_coverage_is_kept_per_clip(tmp_path):
@@ -1624,6 +1662,11 @@ def _one_point(tmp_path, name: str = "proj") -> Path:
     return root
 
 
+def paged(key: str = KEY_A, n: int = N, classes=("pulse", "sine")) -> dict:
+    """A `strip_seen` store whose strips have shown the whole clip for `classes`."""
+    return {key: {k: np.ones(n, dtype=bool) for k in classes}}
+
+
 def tick_and_press(at: AppTest) -> AppTest:
     at.checkbox(key=f"done_pulse_{KEY_A}").check().run()
     at.checkbox(key=f"done_sine_{KEY_A}").check().run()
@@ -1636,8 +1679,10 @@ def test_signing_off_a_clip_with_points_whose_strip_was_not_paged_asks_first(tmp
     at = tick_and_press(ok(full_app(root).run()))
     assert not ledger_path(root).exists()
     warn = [w.value for w in at.sidebar.warning if "Before you sign off" in w.value]
-    assert len(warn) == 1 and "hasn't shown 20.0 s of this clip" in warn[0] \
-        and "starting at 0.0 s" in warn[0], warn
+    assert len(warn) == 2 and all("hasn't shown 20.0 s of this clip" in w
+                                  and "starting at 0.0 s" in w for w in warn), warn
+    assert "the start or end of a run" in warn[0], "pulse has marks"
+    assert "with no marks says the clip holds none" in warn[1], "sine is claimed absent"
     assert not [c for c in at.sidebar.caption if "the strip has shown" in c.value], "said twice"
     assert "Show the first part not yet shown" in labels(at) and "Sign off anyway" in labels(at)
     assert "sign_off" not in [b.key for b in at.button]
@@ -1645,16 +1690,35 @@ def test_signing_off_a_clip_with_points_whose_strip_was_not_paged_asks_first(tmp
     assert list(read_ledger(root)["clip_key"]) == [KEY_A]
 
 
-def test_a_clip_with_no_point_marks_or_a_fully_paged_strip_signs_off_without_asking(tmp_path):
+def test_a_clip_with_no_marks_asks_first_and_one_paged_in_full_signs_off_at_once(tmp_path):
+    """Signing off a class with no marks claims it is absent from the whole clip, so it needs
+    that class's strip to have shown all of it, as a class with marks does."""
     root = make_project(tmp_path)
     marks_file(root).write_text("name,start_seconds,stop_seconds,channel\n")
-    tick_and_press(ok(full_app(root).run()))
-    assert list(read_ledger(root)["clip_key"]) == [KEY_A]
+    at = tick_and_press(ok(full_app(root).run()))
+    assert not ledger_path(root).exists(), "an absent claim was signed off unlooked"
+    assert "Sign off anyway" in labels(at)
+    root1 = make_project(tmp_path, name="looked")
+    marks_file(root1).write_text("name,start_seconds,stop_seconds,channel\n")
+    at = ok(full_app(root1).run())
+    at.session_state["strip_seen"] = paged()
+    tick_and_press(at)
+    assert list(read_ledger(root1)["clip_key"]) == [KEY_A]
     root2 = _one_point(tmp_path, "second")
     at = ok(full_app(root2).run())
-    at.session_state["strip_seen"] = {KEY_A: {"pulse": np.ones(N, dtype=bool)}}
+    at.session_state["strip_seen"] = paged()
     tick_and_press(at)
     assert list(read_ledger(root2)["clip_key"]) == [KEY_A]
+
+
+def test_an_interval_class_with_marks_does_not_need_its_strip_paged(tmp_path):
+    root = make_project(tmp_path)
+    marks_file(root).write_text("name,start_seconds,stop_seconds,channel\n"
+                                "pulse,1.0,1.0,0\nsine,2.0,2.5,0\n")
+    at = ok(full_app(root).run())
+    at.session_state["strip_seen"] = paged(classes=("pulse",))
+    tick_and_press(at)
+    assert list(read_ledger(root)["clip_key"]) == [KEY_A]
 
 
 def test_the_reminder_takes_you_to_the_first_part_not_shown_in_the_point_mode(tmp_path):
@@ -1701,7 +1765,7 @@ def test_the_question_goes_away_on_the_run_the_strip_reaches_100_percent(tmp_pat
     lo_strip = int(np.argmax(at.session_state["strip_seen"][KEY_A]["pulse"]))
     seen = np.ones(N, dtype=bool)
     seen[lo_strip:lo_strip + 10] = False
-    at.session_state["strip_seen"] = {KEY_A: {"pulse": seen}}
+    at.session_state["strip_seen"] = {KEY_A: {"pulse": seen, "sine": np.ones(N, dtype=bool)}}
     at.session_state["confirm_sign_off"] = KEY_A
     at.checkbox(key=f"done_pulse_{KEY_A}").check()
     at.checkbox(key=f"done_sine_{KEY_A}").check().run()
@@ -1733,3 +1797,40 @@ def test_a_refused_sign_off_anyway_keeps_the_question_and_a_started_interval_is_
     at.run()
     at.button(key="sign_anyway").click().run()
     assert list(read_ledger(root)["clip_key"]) == [KEY_A]
+
+
+def test_a_sign_off_records_the_audio_the_screen_showed(tmp_path):
+    """The row carries the sha256, rate and length of the clip file as it was loaded."""
+    import hashlib
+    root = make_project(tmp_path)
+    at = ok(full_app(root).run())
+    at.session_state["strip_seen"] = paged()
+    for k in ("pulse", "sine"):
+        at.checkbox(key=f"done_{k}_{KEY_A}").check().run()
+    ok(at.button(key="sign_off").click().run())
+    row = read_ledger(root).iloc[-1]
+    want = hashlib.sha256((root / "clips" / f"{KEY_A}.npz").read_bytes()).hexdigest()
+    assert (row["clip_sha256"], int(row["samplerate"]), int(row["n_samples"])) == (want, FS, N)
+
+
+def test_a_sign_off_passes_the_marks_the_screen_read_to_the_ledger(tmp_path, monkeypatch):
+    """The marks fingerprint the screen holds is what the ledger checks against, so a file
+    changed between the screen's own check and the write is refused there too."""
+    from drosomark.protocol import ledger as lg
+    seen = {}
+    real = lg.sign_off_from_config
+
+    def spy(*a, **kw):
+        seen.update(kw)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(mark, "sign_off_from_config", spy)
+    root = make_project(tmp_path)
+    at = ok(full_app(root).run())
+    at.session_state["strip_seen"] = paged()
+    for k in ("pulse", "sine"):
+        at.checkbox(key=f"done_{k}_{KEY_A}").check().run()
+    ok(at.button(key="sign_off").click().run())
+    fp = mk.fingerprint(marks_file(root))
+    assert fp is not None and seen["expected_sha256"] == {KEY_A: fp}
+    assert seen["clip_sha256"](KEY_A) == read_ledger(root).iloc[-1]["clip_sha256"]

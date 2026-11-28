@@ -15,6 +15,7 @@ pytest.importorskip("streamlit")
 from test_app_mark import (  # noqa: E402
     KEY_A,
     KEY_B,
+    N,
     full_app,
     labels,
     make_project,
@@ -31,7 +32,7 @@ THREE = [{"name": "tick", "kind": "point", "hotkey": "T", "span_s": 0.03125, "co
          {"name": "hum", "kind": "interval", "hotkey": "H", "span_s": 0.125, "colour": "#2ca02c"},
          {"name": "buzz", "kind": "interval", "hotkey": "Z", "span_s": 0.25,
           "colour": "#9467bd"}]
-EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
+EXAMPLES = Path(__file__).resolve().parents[1] / "src" / "drosomark" / "examples"
 
 
 def _status(at) -> str:
@@ -92,7 +93,7 @@ def test_a_sixteen_channel_clip_uses_a_selector_and_its_channel_is_stored(tmp_pa
     assert not [r for r in mark.key_rows(load_config().schema, 16) if r[0].startswith("0-")]
 
 
-def test_an_interval_only_schema_has_no_point_panel_and_no_strip_gate(tmp_path):
+def test_an_interval_only_schema_has_no_point_panel_and_its_strip_is_counted(tmp_path):
     only = [{"name": "buzz", "kind": "interval", "hotkey": "Z", "span_s": 0.125,
              "colour": "#9467bd"}]
     root = make_project(tmp_path, settings={"classes": only, "survey": {"band_passed": False}})
@@ -100,15 +101,21 @@ def test_an_interval_only_schema_has_no_point_panel_and_no_strip_gate(tmp_path):
     at.button(key="mode_Z").click().run()
     chart = next(e for e in at.get("vega_lite_chart") if str(e.key).startswith(f"mark_{KEY_A}_Z"))
     spec = json.loads(chart.proto.spec)
-    assert len(spec["vconcat"]) == 2, "waveform and the interval panel only"
-    titles = [ly["encoding"]["y"]["axis"]["title"] for ly in (p["layer"][0]
-                                                               for p in spec["vconcat"][1:])]
-    assert titles == ["buzz Hz"]
+    specs = [json.loads(e.proto.spec) for e in at.get("vega_lite_chart")
+             if not str(e.key).startswith("strip_")]
+    panels = [p for p in specs if p.get("layer") and isinstance(p["layer"][0]["mark"], dict)
+              and p["layer"][0]["encoding"].get("color", {}).get("scale", {}).get("scheme")
+              == "magma"]
+    assert len(panels) == 1, "the interval panel only"
+    assert [p["layer"][0]["encoding"]["y"]["axis"]["title"] for p in panels] == ["buzz Hz"]
     params = [p["name"] for p in spec.get("params", [])]
+    params += [p["name"] for lay in spec["layer"] for p in lay.get("params", [])]
     assert "pick_p" not in params and "pick_w" in params
-    assert not [c for c in at.caption if "band-passed" in c.value]
-    assert not [c for c in at.sidebar.caption if "the strip has shown" in c.value]
+    assert [c for c in at.caption if "band-passed 120-190 Hz" in c.value], \
+        "an interval pass draws the interval band"
+    assert [c for c in at.sidebar.caption if "In 'Mark buzz' the strip has shown" in c.value]
     assert "on the waveform or the point spectrogram" not in _status(at)
+    at.session_state["strip_seen"] = {KEY_A: {"buzz": np.ones(N, dtype=bool)}}
     at.checkbox(key=f"done_buzz_{KEY_A}").check().run()
     ok(at.button(key="sign_off").click().run())
     assert list(read_ledger(root)["classes"]) == ["buzz"]
@@ -183,7 +190,7 @@ def test_the_example_practice_set_is_synthetic_complete_and_renders(tmp_path):
 def test_the_shipped_practice_set_matches_its_generator(tmp_path):
     shipped = EXAMPLES / "practice"
     if not shipped.is_dir():
-        pytest.skip("no generated practice set in examples/")
+        pytest.skip("no generated practice set in the package")
     out = tmp_path / "practice"
     subprocess.run([sys.executable, str(EXAMPLES / "make_practice.py"), str(out)], check=True,
                    capture_output=True)
@@ -279,13 +286,19 @@ def test_the_status_line_always_says_what_the_next_click_does(tmp_path):
     assert "X cancels it" in _status(ok(at))
 
 
-def test_the_header_names_the_clip_progress_mode_channel_and_view(tmp_path):
+def test_the_header_is_one_line_and_the_rest_is_said_where_it_is_used(tmp_path):
+    """The header names the clip only, so the view starts high: the progress is in the sidebar,
+    the mode and channel in the status line, the view width beside the zoom and the counts in
+    the steps."""
     at = ok(full_app(make_project(tmp_path)).run())
     at.button(key="mode_P").click().run()
-    head = next(c.value for c in ok(at).caption if c.value.startswith("signed off"))
-    for part in ("signed off 0 of 2", "mode: Mark pulse", "channel: channel 0", "view 31.25 ms",
-                 "0 pulse", "0 sine", "not signed off"):
-        assert part in head, (part, head)
+    assert [s.value for s in ok(at).main.subheader] == [f"clip 1 of 2 · {KEY_A}"]
+    assert not [c for c in at.main.caption if c.value.startswith("signed off")]
+    assert any("signed off 0 of 2" in m.value for m in at.sidebar.markdown)
+    assert "Mark pulse: A click marks a pulse on channel 0" in _status(at)
+    assert "View fixed at 31.25 ms while marking pulse." in [c.value for c in at.sidebar.caption]
+    steps = next(m.value for m in at.sidebar.markdown if m.value.startswith("**Steps:**"))
+    assert "mark every pulse (0 so far)" in steps and "○ sign off" in steps
 
 
 def test_the_help_panel_lists_every_key_a_button_binds_and_nothing_else(tmp_path):
@@ -314,7 +327,7 @@ def test_the_checklist_ticks_each_step_as_it_is_met(tmp_path):
     at = ok(full_app(make_project(tmp_path)).run())
 
     def steps() -> str:
-        return next(m.value for m in at.main.markdown if m.value.startswith("**Steps:**"))
+        return next(m.value for m in at.sidebar.markdown if m.value.startswith("**Steps:**"))
     assert "○ look over the whole clip" in steps(), "opening the clip is not looking it over"
     assert "○ sign off" in steps()
     at.button(key="narrower").click().run()
@@ -328,13 +341,15 @@ def test_the_checklist_ticks_each_step_as_it_is_met(tmp_path):
     assert "○ page the pulse strip through the clip (0%)" in steps()
 
 
-def test_the_checklist_is_drawn_under_the_clip_header_before_the_controls(tmp_path):
+def test_the_checklist_is_in_the_sidebar_under_the_sign_off_and_the_status_leads_the_page(tmp_path):
     at = ok(full_app(make_project(tmp_path)).run())
     main = [m.value for m in at.main.markdown]
-    steps = next(i for i, v in enumerate(main) if v.startswith("**Steps:**"))
-    status = next(i for i, v in enumerate(main) if "class='status'" in v)
-    assert steps < status
-    assert not [m for m in at.sidebar.markdown if "Steps" in m.value]
+    assert "class='status'" in main[1 if main[0].startswith("<style>") else 0]
+    assert not [m for m in main if m.startswith("**Steps:**")]
+    side = [m.value for m in at.sidebar.markdown]
+    steps = next(i for i, v in enumerate(side) if v.startswith("**Steps:**"))
+    sign = next(i for i, v in enumerate(side) if v == "**Sign off**")
+    assert sign < steps
 
 
 def test_every_mark_class_is_drawn_with_its_own_colour_and_a_second_cue(tmp_path):
@@ -387,6 +402,25 @@ def test_the_next_unsigned_key_skips_signed_clips(tmp_path):
     from test_app_mark import write_ledger
     write_ledger(root, [{"clip_key": KEY_B, "annotator": "a2"}])
     at = ok(full_app(root).run())
-    assert at.button(key="next_unsigned").proto.shortcut.lower() == "end"
+    assert at.button(key="next_unsigned").proto.shortcut.lower() == "alt+end"
     at.button(key="next_unsigned").click().run()
     assert ok(at).subheader[0].value == "clip 3 of 3 · clip-c"
+
+
+@pytest.mark.parametrize("letter", ["N", "C", "Z", "D"])
+def test_check_config_refuses_a_hotkey_an_app_refuses(tmp_path, letter, capsys):
+    """One check for both apps and the command line, which refuses a key either app keeps: N and
+    D are the marking app's, Z the review app's, C Streamlit's. A free letter passes."""
+    from drosomark.apps import review
+    from drosomark.cli import main as cli_main
+    from drosomark.schema import LabelSchema
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("classes:\n  - {name: pulse, kind: point, hotkey: " + letter
+                   + ", span_s: 0.03125, colour: '#d55e00'}\n")
+    assert cli_main(["check-config", str(cfg)]) != 0
+    assert f"hotkey {letter}" in capsys.readouterr().err
+    schema = LabelSchema.from_config(load_config()["classes"])
+    for app in (mark, review):
+        app.check_hotkeys(schema)  # the default P and S are free
+    cfg.write_text(cfg.read_text().replace(f"hotkey: {letter}", "hotkey: Q"))
+    assert cli_main(["check-config", str(cfg)]) == 0

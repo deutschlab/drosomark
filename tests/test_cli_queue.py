@@ -73,13 +73,16 @@ def test_queue_takes_every_readable_format(capsys, tmp_path):
     np.savez(d / "clips" / "z.npz", data=np.zeros((FS, 2)), samplerate=FS)
     np.save(d / "clips" / "y.npy", np.zeros((FS, 2)))
     (d / "clips" / "y.json").write_text('{"samplerate": 10000}')
+    (d / "clips" / "notes.txt").write_text("not a clip\n")
     h5py = pytest.importorskip("h5py")
     with h5py.File(d / "clips" / "h.h5", "w") as f:
         f.create_dataset("data", data=np.zeros((FS, 2))).attrs["samplerate"] = FS
     code, _, err = run(capsys, "queue", "--dir", d, "--order", "name")
     assert code == 0
     assert list(queued(d)["clip_key"]) == ["h", "w", "y", "z"]
-    assert "1 file(s) in clips/ have no reader" in err and "y.json" in err
+    # The .npy clip's rate file is part of that clip; only the text file is a stray.
+    assert "1 file(s) in clips/ have no reader" in err and "notes.txt" in err
+    assert "y.json" not in err
 
 
 def test_name_order_sorts_by_clip_key_as_text(capsys, tmp_path):

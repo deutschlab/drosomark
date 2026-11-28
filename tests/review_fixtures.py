@@ -87,8 +87,9 @@ def make_project(tmp_path: Path, *, name: str = "proj", keys=(KEY_PULSE, KEY_EMP
     pd.DataFrame(table).to_csv(root / "candidates.csv", index=False)
     cfg = {"assignment": {"annotators": ["r1", "r2"]},
            "review": {"min_decision_gap_s": 0.0},
+           # A fixed order seed, so a test can name the order; the drawn seed has its own tests.
            "audit": {"group_column": "genotype", "cluster_column": "rig_day",
-                     "blind_columns": ["genotype", "rig_day"]}}
+                     "blind_columns": ["genotype", "rig_day"], "draw_seed": False}}
     if classes is not None:
         cfg["classes"] = classes
     cfg = merge(cfg, settings or {})

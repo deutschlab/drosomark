@@ -768,8 +768,10 @@ def test_a_failed_spot_check_keeps_a_clip_out_of_the_export(tmp_path):
     decide(rp, KEY_EMPTY, vo.Decision("reject"))
     lg.record_verdict(rp.paths, KEY_EMPTY, "missed_sine", stamps=rp.verdict_stamps(KEY_EMPTY),
                       fields={})
-    man = pd.read_csv(rp.export_training(tmp_path / "t"))
-    assert man["clip_key"].tolist() == [KEY_PULSE]
+    man = pd.read_csv(rp.export_training(tmp_path / "t"), keep_default_na=False)
+    assert man.loc[man["trains"], "clip_key"].tolist() == [KEY_PULSE]
+    assert man.set_index("clip_key").at[KEY_EMPTY, "status"] == "spot_check_failed"
+    assert man.set_index("clip_key").at[KEY_EMPTY, "annotation_file"] == ""
     assert not (tmp_path / "t" / f"{KEY_EMPTY}_annotations.csv").exists()
 
 
@@ -1214,7 +1216,12 @@ def test_the_estimand_and_the_checkpoint_rule_are_said_plainly(tmp_path):
     assert ("When each clip in the order is wrong with a chance equal to the tolerance of 5.0%, "
             "this rule calls the group clean with probability at most 0.498%, within the 0.5% "
             "round 1 may spend. Each round may spend half of what the round before it could, so "
-            "all rounds together stay within 1%, each round judged by its own settings.") in text
+            "while audit.conf is unchanged all rounds together stay within 1%.") in text
+    assert ("If at least the tolerance of the clips in the order are wrong, the shuffle leads the "
+            "checkpoints to call the group clean with at most the chance the round may spend, "
+            "however many clips it has.") in text
+    assert "several strata may together spend a multiple of 1 - conf" in text
+    assert "The bootstrap can only block; it adds nothing to the guarantee." in text
     assert "Reading the bound after every clip" not in text
     unclustered = _many(tmp_path / "u", 4, settings={"audit": {"cluster_column": None}})
     _decided(unclustered, n_accept=4)
@@ -1226,10 +1233,13 @@ def test_the_estimand_and_the_checkpoint_rule_are_said_plainly(tmp_path):
 def test_the_reject_report_counts_seconds_and_leaves_out_an_unreadable_clip():
     counted = {"u1": True, "u2": False, "u3": True, "f1": False}
     secs = {"u1": 20.0, "u2": 25.0, "u3": 3.0, "f1": 2.0}
-    share, unread = au.missed_seconds(counted, secs.get)
-    assert share == pytest.approx(23 / 50) and unread == 0
-    share, unread = au.missed_seconds(counted, {"u1": 20.0, "f1": 2.0}.get)
-    assert share == pytest.approx(20 / 22) and unread == 2
+    got = au.wrong_clip_seconds(counted, secs.get)
+    assert got == au.WrongSeconds(share=pytest.approx(23 / 50), wrong_s=23.0, counted_s=50.0,
+                                  n_wrong=2, n_counted=4, n_unread=0)
+    got = au.wrong_clip_seconds(counted, {"u1": 20.0, "f1": 2.0}.get)
+    assert (got.share, got.wrong_s, got.counted_s) == (pytest.approx(20 / 22), 20.0, 22.0)
+    assert (got.n_wrong, got.n_counted, got.n_unread) == (1, 2, 2)
+    assert not hasattr(au, "missed_seconds")
 
 
 def test_a_miss_on_a_reject_counts_in_the_rejected_stratum_only(tmp_path):
@@ -1361,3 +1371,45 @@ def test_the_manifest_carries_the_group_cluster_and_bucket_columns_blind_ones_to
     man = pd.read_csv(rp.export_training(tmp_path / "t"), dtype=str)
     assert {"genotype", "rig_day", "src"} <= set(man.columns)
     assert man.loc[0, "genotype"] == "GENOTYPE_HIDDEN_ALPHA"
+
+
+# ================================================================ partial examination
+
+def test_an_accept_can_leave_classes_unexamined_and_they_are_not_absent(tmp_path):
+    rp = _many(tmp_path, 4, groups=("A",), settings=SMALL)
+    k = rp.cands.keys
+    part = vo.decision_from("accept", ["pulse"], [], rp.schema, unexamined=["sine"])
+    assert part.examined(rp.schema) == ("pulse",) and part.absent(rp.schema) == ()
+    assert part.label() == "Accept: pulse (sine not examined)"
+    assert "missed_sine" not in vo.verdicts_for(part, rp.schema)
+    decide(rp, k[0], part, marks([("pulse", 4000, 2)]))
+    decide(rp, k[1], vo.Decision("accept", ("pulse",)), marks([("pulse", 4000, 2)]))
+    row = pd.read_csv(rp.paths.decisions, dtype=str, keep_default_na=False).iloc[0]
+    assert row["examined"] == "pulse"
+    st = rp.state()
+    assert st.decisions[k[0]] == part and st.decisions[k[1]].unexamined == ()
+    assert rp.pool(stratum(rp, "absent:sine"), st) == [k[1]], \
+        "an unexamined class does not place the clip in its absent stratum"
+    assert k[0] in rp.pool(stratum(rp, "accepted"), st)
+    table = rp.training_table(st).set_index("clip_key")
+    assert table.at[k[0], "examined"] == "pulse" and table.at[k[1], "examined"] == "pulse|sine"
+
+
+def test_an_accept_row_with_a_blank_examined_cell_reads_as_every_class_examined():
+    schema = load_config().schema
+    row = {"decision": "accept", "accepted": "pulse", "hand": "", "examined": ""}
+    assert vo.decision_from_row(row, schema).examined(schema) == ("pulse", "sine")
+    assert vo.decision_from_row({"decision": "accept", "accepted": "pulse"},
+                                schema).unexamined == ()
+    with pytest.raises(ValueError, match="not in"):
+        vo.decision_from_row({**row, "examined": "pulse|buzz"}, schema)
+
+
+@pytest.mark.parametrize("kind, accepted, unexamined, match", [
+    ("reject", (), ("sine",), "only an accept"),
+    ("accept", ("pulse",), ("pulse",), "carry marks"),
+])
+def test_unexamined_classes_that_contradict_the_decision_are_refused(kind, accepted, unexamined,
+                                                                     match):
+    with pytest.raises(ValueError, match=match):
+        vo.Decision(kind, accepted, (), unexamined)

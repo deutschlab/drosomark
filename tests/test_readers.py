@@ -314,7 +314,8 @@ def test_hdf5_without_h5py_says_how_to_install_it(tmp_path, monkeypatch):
     p = tmp_path / "c.h5"
     p.write_bytes(b"not opened: the import fails first")
     monkeypatch.setitem(sys.modules, "h5py", None)
-    with pytest.raises(ImportError, match=r'pip install "drosomark\[hdf5\]"'):
+    with pytest.raises(ImportError,
+                       match=r'python -m pip install "\.\[app,hdf5\]" in the drosomark folder'):
         load_clip(p)
 
 

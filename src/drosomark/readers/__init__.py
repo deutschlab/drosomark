@@ -5,11 +5,14 @@ Built in: `.npz`, `.npy` (rate from a JSON sidecar), `.wav`, `.h5` / `.hdf5` (ne
 Samples keep their stored units; only WAV integers are scaled to full scale 1.0.
 
 Add a format with `register_reader(".dat", fn)`, where `fn(path) -> (data, fs)` gets the same
-checks as a built-in reader.
+checks as a built-in reader. The tools import the modules listed under `readers` in the settings
+with `import_readers`, so a module that registers its reader when imported reaches them too.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+import importlib
+import sys
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 import numpy as np
@@ -21,8 +24,9 @@ from drosomark.readers.npz import NpzReader
 from drosomark.readers.wav import WavReader
 
 __all__ = ["Clip", "ClipReader", "FunctionReader", "Hdf5Reader", "NpyReader", "NpzReader",
-           "WavReader", "finish_clip", "load_clip", "reader_for", "register_reader",
-           "registered_extensions", "reset_readers", "unregister_reader", "whole_rate"]
+           "WavReader", "finish_clip", "import_readers", "load_clip", "reader_for",
+           "register_reader", "registered_extensions", "reset_readers", "unregister_reader",
+           "whole_rate"]
 
 _REGISTRY: dict[str, ClipReader] = {}
 
@@ -84,3 +88,20 @@ def load_clip(path: str | Path, expected_channels: int | None = None) -> Clip:
 
 
 reset_readers()
+
+
+def import_readers(modules: Iterable[str], folder: str | Path | None = None) -> None:
+    """Import each named module, which registers its reader as it is imported. `folder`, the
+    settings file's folder, is searched first. A module already imported is not run again."""
+    names = [str(m).strip() for m in modules]
+    if not names:
+        return
+    where = None if folder is None else str(Path(folder).resolve())
+    if where is not None and where not in sys.path:
+        sys.path.insert(0, where)
+    for name in names:
+        try:
+            importlib.import_module(name)
+        except Exception as exc:
+            raise ValueError(f"the reader module {name!r} listed under `readers` could not be "
+                             f"imported: {type(exc).__name__}: {exc}") from exc

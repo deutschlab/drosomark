@@ -13,8 +13,10 @@ Inside the project folder::
 An accept writes the marks on screen, a reject a file with just its header (a negative example),
 and uncertain no file. Every write holds the file's lock, reads the whole file, changes it and
 replaces it atomically, so two tabs or two people never lose each other's rows. Rows are removed
-in three places only: reopening a clip removes its decisions, undo removes the reviewer's own
-latest decision, and verdict undo the reviewer's own latest verdict. The spot-check files
+in three places only: reopening a clip removes every decision row of the clip; undo reopens the
+clip of the reviewer's own latest decision, so it too removes every row of that clip, and only
+when no other reviewer has a row there; and verdict undo removes the reviewer's own latest
+verdict. The spot-check files
 (`audit.csv`, `spot_order.csv`, `spot_rounds.csv`) share one lock.
 
 Each row carries stamps of what it was made against: the clip and its proposals for a decision;
@@ -37,7 +39,7 @@ import pandas as pd
 
 from drosomark._io import atomic_csv, file_lock
 from drosomark.protocol import marks as mk
-from drosomark.protocol.review.candidates import proposals_path
+from drosomark.protocol.review.candidates import DETECTOR_FILE, PROPOSALS_DIR, proposals_path
 from drosomark.protocol.review.vocabulary import (
     ACCEPT,
     GOOD,
@@ -65,7 +67,7 @@ STAMP_COLUMNS = ("reviewer", "seed", "config_sha256", "convention_version", "con
                  "tool_version", "tool_sha256", "ui_session")
 DECISION_COLUMNS = ("clip_key", "decision", "accepted", "hand", "examined", "proposed", "written",
                     "added", "dropped", "swept", "decided_utc", "decision_id", "clip_stamp",
-                    "proposal_stamp", "annotation_stamp", *STAMP_COLUMNS)
+                    "proposal_stamp", "annotation_stamp", "detector_stamp", *STAMP_COLUMNS)
 AUDIT_COLUMNS = ("clip_key", "verdict", "audited_decision", "audited_accepted", "stratum",
                  "first_look", "audited_utc", "verdict_id", "decision_id", "clip_stamp",
                  "annotation_stamp", "round",
@@ -74,8 +76,14 @@ AUDIT_COLUMNS = ("clip_key", "verdict", "audited_decision", "audited_accepted", 
 ROUND_COLUMN = "round"
 FIRST_ROUND = 1
 _AUDIT_REQUIRED = tuple(c for c in AUDIT_COLUMNS if c != ROUND_COLUMN)
-ORDER_COLUMNS = ("stratum", "round", "position", "clip_key", "decision_id", "frozen_utc")
-RULE_COLUMNS = ("conf", "tolerance", "max_slips", "min_audited", "seed", "n_boot", "checkpoints")
+# `group_seed` is the seed the clip's group was ordered by when its order was fixed; an order
+# written without it is read as it stands.
+GROUP_SEED_COLUMN = "group_seed"
+ORDER_COLUMNS = ("stratum", "round", "position", "clip_key", "decision_id", "frozen_utc",
+                 GROUP_SEED_COLUMN)
+_ORDER_REQUIRED = ORDER_COLUMNS[:-1]
+RULE_COLUMNS = ("conf", "tolerance", "max_slips", "min_audited", "seed", "n_boot", "checkpoints",
+                "seed_source")
 # `settings` holds the round's whole stored settings as JSON (see `audit.round_settings`).
 SETTINGS_COLUMN = "settings"
 ROUND_COLUMNS = ("stratum", "round", "started_utc", "reviewer", "opened_by", *RULE_COLUMNS,
@@ -129,11 +137,21 @@ class ReviewPaths:
     def proposals(self, clip_key: str) -> Path:
         return proposals_path(self.root, clip_key)
 
+    @property
+    def detector(self) -> Path:
+        """The optional record of the detector that wrote the proposals."""
+        return self.root / PROPOSALS_DIR / DETECTOR_FILE
+
     def make(self) -> None:
         self.accepted.mkdir(parents=True, exist_ok=True)
 
 
 # ----------------------------------------------------------------------------------- stamps
+
+def bytes_stamp(data: bytes) -> str:
+    """The stamp `file_stamp` gives a file holding `data`."""
+    return hashlib.blake2b(bytes(data), digest_size=8).hexdigest()
+
 
 def file_stamp(path: str | Path) -> str:
     """A 16-hex content hash of the file, or `missing` when there is none."""
@@ -236,6 +254,23 @@ def last_row_id(df: pd.DataFrame | None, clip_key: str, id_column: str = "decisi
 
 # ---------------------------------------------------------------------------- decisions
 
+# The column of an accepted marks file that says where each mark came from (see
+# `editing.mark_origins`). Readers of marks files ignore it.
+ORIGIN_COLUMN = "origin"
+
+
+def _write_accepted(marks: mk.Marks, path: Path, proposals: mk.Marks | None, tol: int,
+                    point_window: int) -> None:
+    if proposals is None:
+        mk.write_marks(marks, path)
+        return
+    from drosomark.protocol.review.editing import mark_origins
+
+    frame = marks.to_frame()
+    frame[ORIGIN_COLUMN] = mark_origins(marks, proposals, tol, point_window)
+    atomic_csv(frame, path)
+
+
 def _empty_marks(schema: LabelSchema) -> mk.Marks:
     return mk.Marks(fs=1, schema=schema, n_channels=1)
 
@@ -257,14 +292,19 @@ def check_decision_marks(decision: Decision, marks: mk.Marks | None) -> None:
 
 def record_decision(paths: ReviewPaths, schema: LabelSchema, clip_key: str, decision: Decision,
                     marks: mk.Marks | None, *, seen_id: str | None,
-                    stamps: Mapping[str, str], fields: Mapping[str, object]) -> dict[str, str]:
+                    stamps: Mapping[str, str], fields: Mapping[str, object],
+                    proposals: mk.Marks | None = None, tol: int = 0,
+                    point_window: int = 0) -> dict[str, str]:
     """Write a clip's marks and then its decision row, under the ledger's lock.
 
     `seen_id` is the id of the clip's last row the screen read ("" for none); when the ledger
     holds a different one, DecisionConflict is raised and nothing is written. None skips that
-    check. `stamps` holds the clip and proposals stamps, `fields` every other column. The row
-    records the marks' stamp, so a crash between the two writes leaves marks no row vouches for,
-    which the export and the spot-check refuse.
+    check. `stamps` holds the clip and proposals stamps, `fields` every other column. With
+    `proposals`, an accept's marks file gets an `origin` column saying, per mark, whether it is
+    `proposed`, `moved` or `added` (`editing.mark_origins`, with `tol` and `point_window` in
+    samples). The row
+    records the marks' stamp and the detector record's stamp, so a crash between the two writes
+    leaves marks no row vouches for, which the export and the spot-check refuse.
     """
     check_decision_marks(decision, marks)
     paths.make()
@@ -277,13 +317,16 @@ def record_decision(paths: ReviewPaths, schema: LabelSchema, clip_key: str, deci
         ann = paths.annotation(clip_key)
         if decision.kind == UNCERTAIN:
             ann.unlink(missing_ok=True)
+        elif decision.kind == ACCEPT:
+            _write_accepted(marks, ann, proposals, tol, point_window)
         else:
-            mk.write_marks(marks if decision.kind == ACCEPT else _empty_marks(schema), ann)
+            mk.write_marks(_empty_marks(schema), ann)
         row = {**{c: "" for c in DECISION_COLUMNS}, **{k: v for k, v in fields.items()},
                "clip_key": clip_key, "decision": decision.kind,
                "accepted": join(decision.accepted), "hand": join(decision.hand),
                "examined": join(decision.examined(schema)), "decided_utc": _now(),
-               "decision_id": _row_id(), **stamps, "annotation_stamp": file_stamp(ann)}
+               "decision_id": _row_id(), **stamps, "annotation_stamp": file_stamp(ann),
+               "detector_stamp": file_stamp(paths.detector)}
         atomic_csv(_with_row(df, row, DECISION_COLUMNS), paths.decisions)
     return {k: "" if v is None else str(v) for k, v in row.items()}
 
@@ -322,7 +365,8 @@ def last_own_id(df: pd.DataFrame | None, reviewer: str, id_column: str = "decisi
 
 def undo_last_decision(paths: ReviewPaths, reviewer: str, seen_id: str | None = None,
                        before: Callable[[str], None] | None = None) -> str | None:
-    """Reopen the clip of `reviewer`'s last decision; its key, or None when they have none.
+    """Reopen the clip of `reviewer`'s last decision: every decision row of that clip and its
+    marks are removed, as `reopen` does. Its key, or None when they have none.
 
     Refused with DecisionConflict, with nothing removed: `seen_id` given and not the id of the
     reviewer's last row (the screen is stale); the clip decided again since by anyone; and a clip
@@ -462,7 +506,7 @@ def read_rounds(paths: ReviewPaths) -> dict[str, int]:
 def read_orders(paths: ReviewPaths) -> dict[tuple[str, int], dict[str, str]]:
     """Per (stratum, round), the fixed order: each clip and the id of the decision it held when it
     entered the order, in order."""
-    df = read_log(paths.order, ORDER_COLUMNS)
+    df = read_log(paths.order, _ORDER_REQUIRED)
     out: dict[tuple[str, int], dict[str, str]] = {}
     if df is None:
         return out
@@ -476,23 +520,40 @@ def read_orders(paths: ReviewPaths) -> dict[tuple[str, int], dict[str, str]]:
     return out
 
 
+def read_order_seeds(paths: ReviewPaths) -> dict[tuple[str, int], dict[str, int | None]]:
+    """Per (stratum, round), the seed each clip's group was ordered by, or None for a row
+    written without one."""
+    df = read_log(paths.order, _ORDER_REQUIRED)
+    out: dict[tuple[str, int], dict[str, int | None]] = {}
+    for _, r in (df.iterrows() if df is not None else ()):
+        cell = str(r.get(GROUP_SEED_COLUMN, "") or "").strip()
+        if cell and not cell.isdigit():
+            raise ValueError(f"{paths.order} has a group seed that is not a whole number; it is "
+                             "written only by drosomark review. Do not edit it by hand.")
+        entry = out.setdefault((str(r["stratum"]), round_number(r["round"])), {})
+        entry.setdefault(str(r["clip_key"]), int(cell) if cell else None)
+    return out
+
+
 def append_order(paths: ReviewPaths, stratum: str, round_no: int,
-                 entries: Iterable[tuple[str, str]]) -> int:
-    """Add (clip key, decision id) entries to the end of a round's order, skipping clips already
-    in it; how many were added. The caller holds `spot_lock`."""
-    df = read_log(paths.order, ORDER_COLUMNS)
+                 entries: Iterable[tuple[str, str] | tuple[str, str, int]]) -> int:
+    """Add (clip key, decision id[, group seed]) entries to the end of a round's order, skipping
+    clips already in it; how many were added. The caller holds `spot_lock`."""
+    df = read_log(paths.order, _ORDER_REQUIRED)
     have = read_orders(paths).get((stratum, round_no), {})
-    new = [(k, d) for k, d in entries if k not in have]
+    new = [(e[0], e[1], e[2] if len(e) > 2 else "") for e in entries if e[0] not in have]
     if not new:
         return 0
     start = len(have)
     now = _now()
     rows = pd.DataFrame([{"stratum": stratum, "round": str(round_no), "position": str(start + i),
-                          "clip_key": k, "decision_id": d, "frozen_utc": now}
-                         for i, (k, d) in enumerate(new)])
+                          "clip_key": k, "decision_id": d, "frozen_utc": now,
+                          GROUP_SEED_COLUMN: str(seed)}
+                         for i, (k, d, seed) in enumerate(new)])
     out = rows if df is None or not len(df) else pd.concat([df, rows], ignore_index=True)
-    atomic_csv(out.reindex(columns=list(df.columns) if df is not None else list(ORDER_COLUMNS))
-               .fillna(""), paths.order)
+    cols = list(df.columns) if df is not None else []
+    cols += [c for c in ORDER_COLUMNS if c not in cols]
+    atomic_csv(out.reindex(columns=cols).fillna(""), paths.order)
     return len(new)
 
 
@@ -541,13 +602,16 @@ def verdict_stamps(paths: ReviewPaths, clip_path: str | Path, clip_key: str,
 
 
 __all__ = ["ACCEPTED_DIR", "AUDIT_COLUMNS", "AUDIT_FILE", "COVERAGE", "DECISIONS_FILE",
-           "DECISION_COLUMNS", "DecisionConflict", "FIRST", "FIRST_ROUND", "NOT_CLEAN_BEFORE",
+           "DECISION_COLUMNS", "DecisionConflict", "FIRST", "FIRST_ROUND", "GROUP_SEED_COLUMN",
+           "NOT_CLEAN_BEFORE",
            "RULE_COLUMNS", "MISSING", "ORDER_COLUMNS", "ORDER_FILE", "REJECT",
            "REVIEW_DIR", "ROUNDS_FILE", "ROUND_COLUMN", "ROUND_COLUMNS", "ReviewPaths",
-           "SETTINGS_COLUMN", "TOOL_LOG",
-           "append_order", "append_round", "check_decision_marks", "decision_stamps",
+           "ORIGIN_COLUMN", "SETTINGS_COLUMN", "TOOL_LOG",
+           "append_order", "append_round", "bytes_stamp", "check_decision_marks",
+           "decision_stamps",
            "file_stamp", "last_own_id", "last_row_id", "latest_live", "live_rows",
-           "read_decisions", "read_log", "read_orders", "read_round_rows", "read_rounds",
+           "read_decisions", "read_log", "read_order_seeds", "read_orders", "read_round_rows",
+           "read_rounds",
            "read_verdicts",
            "record_decision", "record_verdict", "reopen", "round_number", "spot_lock",
            "stamp_matches", "undo_last_decision", "undo_last_verdict", "verdict_stamps"]

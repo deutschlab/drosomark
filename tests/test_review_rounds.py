@@ -94,7 +94,10 @@ def _closed_pool_false_clean(cfg, runs: int, seed: int, round_no: int = 1) -> fl
 def test_calibration_of_the_exact_rule_at_the_defaults(runs):
     """A calibration check of the exact rule, not a test of the order: at the defaults, round 1
     calls a group at the tolerance clean at about the rule's own exact rate, 0.50%. A reflowing
-    order gives the same rate here, so the order is tested by the D2 tests below."""
+    order gives the same rate here, so the order is tested by the D2 tests below. Power: with
+    2500 runs the bar is 0.50% + 3 standard errors, about 0.92%, so it catches a rule that spends
+    about twice its share, not a small excess; the exact recursions in test_stats_checkpoints.py
+    are the precise check."""
     cfg = load_config()
     fc = false_clean_probability(au.audit_checkpoints(cfg, 1), 0.05)
     assert fc == pytest.approx(0.0049824, abs=1e-6)
@@ -141,7 +144,10 @@ def _rounds_ever_clean(cfg, n_clips: int, policy: str, runs: int, seed: int,
 def test_ten_rounds_together_stay_within_one_minus_conf(runs, n_clips, policy):
     """Through the library's own order and report: over 10 rounds, a group at the tolerance is
     ever called clean at a checkpoint at most 1 - conf of the time, within 3 standard errors.
-    With 600 clips no round reaches a census, so this is every clean call."""
+    With 600 clips no round reaches a census, so this is every clean call. Power: the fast case
+    (300 runs) has a bar near 2.7%, so it catches only a gross overspend such as every round
+    spending the whole budget (its control below); the slow cases bring the bar to 1.5 to
+    1.7%."""
     cfg = load_config()
     alpha = 1 - float(cfg["audit"]["conf"])
     rate = _rounds_ever_clean(cfg, n_clips, policy, runs, seed=20261116)
@@ -873,7 +879,9 @@ def test_a_new_bucket_value_moves_no_count(tmp_path):
 
 # =============================================================== G3: training needs the gates
 
-def test_a_training_table_cannot_be_built_without_the_gates(tmp_path):
+def test_a_training_table_needs_the_held_clips_passed_by_name(tmp_path):
+    """`held` has no default and is keyword-only, so a caller cannot build the table without
+    writing down what the gates hold; an empty mapping is a choice the caller makes."""
     rp = _many(tmp_path, 2, groups=("A",))
     st = rp.state()
     with pytest.raises(TypeError):
@@ -897,10 +905,10 @@ def test_the_reject_seconds_rest_on_the_clips_the_report_counts(tmp_path):
     lg.reopen(rp.paths, seq[0])
     decide(rp, seq[0], ACCEPT_P, marks([("pulse", 100, 0)], n_ch=2))
     rep = report(rp, "rejected")
-    share, unread = au.missed_seconds(rep.counted, lambda k: 0.6)
+    got = au.wrong_clip_seconds(rep.counted, lambda k: 0.6)
     assert rep.pooled.n_flagged == sum(rep.counted.values()) == 1
-    assert share == pytest.approx(rep.pooled.n_flagged / rep.pooled.n_audited)
-    assert unread == 0
+    assert got.share == pytest.approx(rep.pooled.n_flagged / rep.pooled.n_audited)
+    assert (got.n_wrong, got.n_counted, got.n_unread) == (1, rep.pooled.n_audited, 0)
 
 
 # =============================================================== S3: replace on each platform
@@ -958,7 +966,7 @@ def test_each_round_has_its_own_checkpoints_and_the_report_quotes_its_figure(rou
             f"{rungs[0]},") in text
     assert (f"this rule calls the group clean with probability at most {fc * 100:.3g}%, within "
             f"the {0.01 / 2 ** round_no * 100:.3g}% round {round_no} may spend") in text
-    assert "so all rounds together stay within 1%, each round judged by its own settings." in text
+    assert "so while audit.conf is unchanged all rounds together stay within 1%." in text
     assert "0.98%" not in text
 
 
@@ -1197,7 +1205,8 @@ def test_the_bounds_are_printed_at_the_round_s_level(round_no, label):
     assert ga.upper != clopper_pearson_upper(0, rungs[0], 0.99)
     text = "\n".join(au.report_lines(rep))
     assert f"{label} upper bound {ga.upper * 100:.1f}%, read at the checkpoint" in text
-    assert f"one-sided {label} upper bound" in text and "exact one-sided" not in text
+    assert f"one-sided {label} Clopper-Pearson figure over the pooled sample" in text
+    assert "exact one-sided" not in text
 
 
 def test_a_good_in_a_group_that_is_not_clean_cannot_be_undone(tmp_path):
@@ -1323,6 +1332,7 @@ CHANGED = {
     "audit.max_slips": {"audit": {"max_slips": 3}},
     "audit.n_boot": {"audit": {"n_boot": 200}},
     "audit.seed": {"audit": {"seed": 7}},
+    "audit.draw_seed": {"audit": {"draw_seed": True}},
     "audit.review_seed": {"audit": {"review_seed": 7}},
     "audit.group_column": {"audit": {"group_column": None}},
     "audit.cluster_column": {"audit": {"cluster_column": None}},

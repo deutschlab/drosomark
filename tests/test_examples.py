@@ -7,15 +7,18 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
 from drosomark import cli
 from drosomark.config import load_config
+from drosomark.display import resolve_display
+from drosomark.display.waveform import band_pass
 from drosomark.readers import load_clip
 
 REPO = Path(__file__).resolve().parents[1]
-EXAMPLES = REPO / "examples"
+EXAMPLES = REPO / "src" / "drosomark" / "examples"
 OTHER = EXAMPLES / "other_rig"
 # Folders the apps write into a project; never part of the shipped example.
 WRITTEN = ("annotations", "review", "returns")
@@ -52,6 +55,26 @@ def test_every_bundled_example_passes_check_config_at_its_own_rate(capsys, confi
     assert code == 0 and out.rstrip().endswith("ok"), out
 
 
+@pytest.mark.parametrize("name", ["practice", "review_demo"])
+def test_every_pulse_answer_is_the_largest_band_passed_excursion_and_some_are_negative(name):
+    root = EXAMPLES / name
+    cfg = load_config(root / "config.yaml")
+    answers = pd.read_csv(root / "answers.csv")
+    answers = answers[answers["name"] == "pulse"]
+    assert len(answers)
+    signs = []
+    for key, rows in answers.groupby("clip_key"):
+        x, fs = load_clip(root / "clips" / f"{key}.wav", cfg.n_channels)
+        y = band_pass(x, fs, resolve_display(cfg, fs))
+        half = round(0.002 * fs)         # half a period of the 250 Hz carrier
+        for _, r in rows.iterrows():
+            at, ch = round(r["start_seconds"] * fs), int(r["channel"])
+            around = y[at - half:at + half + 1, ch]
+            assert int(np.argmax(np.abs(around))) == half, (key, r["start_seconds"])
+            signs.append(np.sign(y[at, ch]))
+    assert {1.0, -1.0} <= set(signs), signs
+
+
 def test_the_other_rig_is_one_channel_at_44_1_khz_with_its_own_classes():
     cfg = load_config(OTHER / "config.yaml")
     assert cfg.n_channels == 1 and cfg["mains_fundamental_hz"] == 60.0
@@ -70,8 +93,8 @@ def test_the_other_rig_is_small_and_its_outputs_are_not_tracked():
     assert size < 300_000, size
     if (REPO / ".git").exists() and shutil.which("git"):
         for sub in WRITTEN:
-            r = subprocess.run(["git", "check-ignore", "-q", f"examples/other_rig/{sub}/x.csv"],
-                               cwd=REPO)
+            r = subprocess.run(["git", "check-ignore", "-q",
+                                f"src/drosomark/examples/other_rig/{sub}/x.csv"], cwd=REPO)
             assert r.returncode == 0, sub
 
 

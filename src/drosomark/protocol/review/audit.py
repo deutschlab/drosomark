@@ -2,12 +2,12 @@
 
 Accepting a clip with the detector's marks is one click, so the accepted set has an error rate,
 and the spot-check measures it: the share of a group's clips in a stratum that would teach
-something wrong. Each stratum is a set of decided clips. Its checks run in rounds, and each round
-has its own seeded random order. A group's order is fixed, and its clips shown, only once every
-clip of the group is decided (Uncertain counts as decided), so the first clips checked are a
-random sample of the group's clips in the stratum. A clip that enters the stratum after its
-group's order is fixed is not covered by the round; a new round covers it. A verdict counts only
-in the stratum and round it was recorded in, on the decision it judged.
+something wrong. Each stratum is a set of decided clips. Its checks run in rounds, and in each
+round each group has its own seeded random order. A group's order is fixed, and its clips shown,
+only once every clip of the group is decided (Uncertain counts as decided), so the first clips
+checked are a random sample of the group's clips in the stratum. A clip that enters the stratum
+after its group's order is fixed is not covered by the round; a new round covers it. A verdict
+counts only in the stratum and round it was recorded in, on the decision it judged.
 
 Each round is judged by its own `Rule` and grouped by its own stored settings (`round_settings`):
 both are stored when the round's order is first fixed (round 1) or when the round starts (later
@@ -16,9 +16,21 @@ at fixed checkpoints (`stats.bounds.checkpoints`): with at most k wrong among th
 of its order it is clean at checkpoint k, otherwise it goes on to the next, and past the last it
 is not clean. Only an unbroken run of checked clips from the start of the order counts, so
 checking out of order cannot pick the sample. With a cluster column a checkpoint passes only when
-the cluster bootstrap is below the tolerance too. Round r places its checkpoints for a false-clean
-chance of (1 - conf) / 2**r, so while conf is unchanged all rounds together stay within 1 - conf
-(`stats.bounds.round_alpha`).
+the cluster bootstrap is below the tolerance too; that gate can only block, and lies outside the
+guarantee. Round r places its checkpoints for a false-clean chance of alpha_r = (1 - conf) / 2**r,
+so while conf is unchanged all rounds together stay within 1 - conf (`stats.bounds.round_alpha`);
+the report adds up what the stratum's stored rounds spent.
+
+The guarantee is about the design: if at least the tolerance of the clips in a group's fixed order
+are wrong, the seeded shuffle leads the rule to call the group clean with probability at most
+alpha_r. The binomial chance bounds that for every number of clips, and a census is exact. Each
+stratum is judged on its own, so S strata may spend up to S * (1 - conf) between them.
+
+Each group's order seed is drawn from the operating system's entropy at the moment that group's
+order is fixed, once every clip of the group is decided, and stored with the group's rows of the
+order, so no group's order can be known before its decisions are made and every order can be
+reproduced after (`group_seeds`, `order_by_group`). With `audit.draw_seed` off, every group of a
+round takes the round's seed from `audit.seed`, which is known in advance, and the report says so.
 
 Counted as wrong: a verdict that found the clip wrong (a slip, which stays counted after the clip
 is decided again), a skip, and a clip decided again after it entered the round's order. A group
@@ -36,14 +48,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import secrets
 import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
 from drosomark.config import Config
-from drosomark.protocol.review.candidates import Candidates, seeded_order
+from drosomark.protocol.review.candidates import Candidates, seeded_order, seeded_rank
 from drosomark.protocol.review.vocabulary import (
     ACCEPT,
     REJECT,
@@ -126,12 +139,17 @@ def round_seed(seed: int, round_no: int) -> int:
 
 
 RULE_FIELDS = ("conf", "tolerance", "max_slips", "min_audited", "seed", "n_boot", "checkpoints")
+# How a stored seed was chosen: drawn from OS entropy, or taken from `audit.seed`.
+DRAWN, CONFIGURED = "drawn", "audit.seed"
+# Bits of a drawn seed: it stays a non-negative 64-bit integer.
+SEED_BITS = 63
 
 
 @dataclass(frozen=True)
 class Rule:
     """The settings one spot-check round is judged by: the `audit` settings when the round's rule
-    was stored, and the checkpoints they gave."""
+    was stored, and the checkpoints they gave. `seed_drawn` says the seed came from OS entropy
+    rather than `audit.seed`."""
 
     round_no: int
     conf: float
@@ -141,6 +159,7 @@ class Rule:
     seed: int
     n_boot: int
     checkpoints: tuple[int, ...]
+    seed_drawn: bool = field(default=False, compare=False)
 
     @classmethod
     def from_config(cls, cfg: Config, round_no: int = 1) -> Rule:
@@ -152,30 +171,35 @@ class Rule:
 
     @classmethod
     def from_row(cls, row: Mapping[str, object], round_no: int) -> Rule:
-        """A rule read back from its stored row. Refused: a value that is not a number, or
-        checkpoints that are not rising whole numbers from 1."""
+        """A rule read back from its stored row. Refused: a value that is not a number, and
+        checkpoints other than those the stored conf, tolerance, max_slips and min_audited give
+        for this round."""
+        unreadable = (f"the stored settings of spot-check round {round_no} cannot be read; the "
+                      "spot-check files are written only by drosomark review. Do not edit them "
+                      "by hand.")
         try:
             out = cls(round_no=int(round_no), conf=float(row["conf"]),
                       tolerance=float(row["tolerance"]), max_slips=int(row["max_slips"]),
                       min_audited=int(row["min_audited"]), seed=int(row["seed"]),
                       n_boot=int(row["n_boot"]),
-                      checkpoints=tuple(int(x) for x in str(row["checkpoints"]).split("|")))
+                      checkpoints=tuple(int(x) for x in str(row["checkpoints"]).split("|")),
+                      seed_drawn=str(row.get("seed_source", "")) == DRAWN)
+            want = tuple(checkpoints(out.tolerance, 1.0 - round_alpha(out.conf, out.round_no),
+                                     out.max_slips, out.min_audited))
         except (KeyError, TypeError, ValueError):
-            out = None
-        cps = out.checkpoints if out is not None else ()
-        rising = bool(cps) and cps[0] >= 1 and all(a < b for a, b in zip(cps, cps[1:],
-                                                                          strict=False))
-        if out is None or not rising or not 0 < out.conf < 1 or not 0 < out.tolerance < 1:
-            raise ValueError(f"the stored settings of spot-check round {round_no} cannot be "
-                             "read; the spot-check files are written only by drosomark review. "
-                             "Do not edit them by hand.")
+            raise ValueError(unreadable) from None
+        if out.checkpoints != want:
+            raise ValueError(f"the stored checkpoints of spot-check round {round_no} "
+                             f"({'|'.join(map(str, out.checkpoints))}) are not the ones its "
+                             f"stored settings give ({'|'.join(map(str, want))}). {unreadable}")
         return out
 
     def as_row(self) -> dict[str, str]:
         return {"conf": f"{self.conf!r}", "tolerance": f"{self.tolerance!r}",
                 "max_slips": str(self.max_slips), "min_audited": str(self.min_audited),
                 "seed": str(self.seed), "n_boot": str(self.n_boot),
-                "checkpoints": "|".join(str(n) for n in self.checkpoints)}
+                "checkpoints": "|".join(str(n) for n in self.checkpoints),
+                "seed_source": DRAWN if self.seed_drawn else CONFIGURED}
 
     @property
     def alpha(self) -> float:
@@ -188,11 +212,15 @@ class Rule:
         return 1.0 - self.alpha
 
     def note_if_changed(self, current: Rule) -> str | None:
-        """A sentence saying this round keeps its own settings, when `current` differs."""
-        if current == self:
+        """A sentence saying this round keeps its own settings, when `current` differs. A drawn
+        seed is not compared: the config has none to compare it with."""
+        others = [n for n in RULE_FIELDS[2:-1] if not (n == "seed" and self.seed_drawn)]
+        same = (self.round_no, self.conf, self.tolerance, self.checkpoints) == (
+            current.round_no, current.conf, current.tolerance, current.checkpoints)
+        if same and all(getattr(self, n) == getattr(current, n) for n in others):
             return None
         shown = [f"conf {self.conf:g}", f"tolerance {self.tolerance:g}"]
-        shown += [f"{name} {getattr(self, name)}" for name in RULE_FIELDS[2:-1]
+        shown += [f"{name} {getattr(self, name)}" for name in others
                   if getattr(self, name) != getattr(current, name)]
         return (f"Round {self.round_no} is judged by the settings it started with "
                 f"({', '.join(shown)}), not the current ones.")
@@ -262,25 +290,62 @@ def settings_notes(stored: Mapping[str, Mapping[str, object]],
     return out
 
 
+def seed_note(rule: Rule) -> str | None:
+    """A warning when a round's order follows `audit.seed`, which was known before any decision."""
+    if rule.seed_drawn:
+        return None
+    return (f"Round {rule.round_no}'s order follows audit.seed ({rule.seed}), which was set "
+            "before the decisions were made, so anyone who knew it could tell which clips would "
+            "be checked first. With audit.draw_seed on, each group draws its own seed when its "
+            "order is fixed.")
+
+
+def new_rule(cfg: Config, round_no: int) -> Rule:
+    """The rule a round is stored with when it starts: the config's, with its seed drawn from OS
+    entropy unless `audit.draw_seed` is off. A drawn round seed seeds the cluster bootstrap only;
+    each group's order has its own seed (`group_seeds`)."""
+    rule = Rule.from_config(cfg, round_no)
+    if cfg["audit"]["draw_seed"]:
+        rule = replace(rule, seed=secrets.randbits(SEED_BITS), seed_drawn=True)
+    return rule
+
+
 def _rule(cfg: Config, round_no: int, rule: Rule | None) -> Rule:
     return rule if rule is not None else Rule.from_config(cfg, round_no)
 
 
 def audit_order(pool: Iterable[str], cfg: Config, round_no: int = 1, *,
                 rule: Rule | None = None) -> list[str]:
-    """A seeded uniform random order of `pool` for one round, so within each group any start of
-    it is a random sample of the group's clips in `pool`. The seed is the rule's, when given."""
+    """A seeded uniform random order of `pool` under the round's seed (the rule's, when given),
+    the order every group takes with `audit.draw_seed` off, so within each group any start of it
+    is a random sample of the group's clips in `pool`."""
     seed = rule.seed if rule is not None else int(cfg["audit"]["seed"])
     return seeded_order(pool, round_seed(seed, rule.round_no if rule is not None else round_no))
 
 
 def round_order(fixed: Sequence[str], pool: Iterable[str], cfg: Config,
                 round_no: int = 1, *, rule: Rule | None = None) -> list[str]:
-    """A round's order: the clips already fixed, in place, then the rest of `pool` in the round's
-    seeded order. The project passes as `pool` only the clips of groups whose pile is closed and
-    whose order is not fixed yet."""
+    """The clips already fixed, in place, then the rest of `pool` in `audit_order`: a round's
+    order when every group takes the round's seed."""
     have = set(fixed)
     return list(fixed) + audit_order([k for k in pool if k not in have], cfg, round_no, rule=rule)
+
+
+def group_seeds(rule: Rule, groups: Iterable[str]) -> dict[str, int]:
+    """The order seed of each group whose order is being fixed now. With a drawn rule, a fresh
+    draw from OS entropy per group, so a group's order cannot be computed before it is fixed;
+    otherwise the round's seed from `audit.seed` for every group (see `seed_note`)."""
+    if rule.seed_drawn:
+        return {g: secrets.randbits(SEED_BITS) for g in groups}
+    return dict.fromkeys(groups, round_seed(rule.seed, rule.round_no))
+
+
+def order_by_group(pool: Iterable[str], group_of: Callable[[str], str],
+                   seeds: Mapping[str, int]) -> list[str]:
+    """`pool` in seeded order, each clip ranked by its own group's seed, so each group's part is
+    `seeded_order` of the group's clips under that seed. With one seed for every group it is
+    `seeded_order(pool, seed)`."""
+    return sorted(pool, key=lambda k: (seeded_rank(k, seeds[group_of(k)]), k))
 
 
 def group_runs(order: Sequence[str], checked: set[str],
@@ -378,7 +443,9 @@ class StratumReport:
     round's order leaves out; `open_groups` the groups with decided clips here whose pile is not
     closed, each with its count of undecided clips; `in_run` the clips in a group's run.
     `false_clean` is this round's exact false-clean chance at the tolerance, and `alpha` what the
-    round may spend. `gated` says a training gate holds this stratum."""
+    round may spend. `gated` says a training gate holds this stratum. `spent` lists, per round of
+    the stratum so far, its number, what it may spend and its tolerance, as stored; `budget` is
+    1 - conf under the current settings."""
 
     stratum: Stratum
     n_pool: int
@@ -403,6 +470,8 @@ class StratumReport:
     open_groups: dict[str, int] = field(default_factory=dict)
     in_run: frozenset[str] = frozenset()
     gated: bool = False
+    spent: list[tuple[int, float, float]] = field(default_factory=list)
+    budget: float | None = None
 
     @property
     def level(self) -> float:
@@ -631,22 +700,45 @@ def checkpoint_rule(rungs: list[int], tol: float, conf: float, false_clean: floa
             f"each clip in the order is wrong with a chance equal to the tolerance of {_pct(tol)}, "
             f"this rule calls the group clean with probability at most {_pct3(false_clean)}, "
             f"within the {_pct3(round_alpha(conf, round_no))} round {round_no} may spend. Each "
-            "round may spend half of what the round before it could, so all rounds together stay "
-            f"within {(1 - conf) * 100:g}%, each round judged by its own settings.")
+            "round may spend half of what the round before it could, so while audit.conf is "
+            f"unchanged all rounds together stay within {(1 - conf) * 100:g}%.")
+
+
+def spent_line(rep: StratumReport) -> str | None:
+    """What the stratum's rounds so far may spend together, each at its stored settings, with a
+    warning when the total is above the current 1 - conf; None when no round is listed."""
+    if not rep.spent:
+        return None
+    total = sum(a for _, a, _ in rep.spent)
+    each = ", ".join(f"round {q} {_pct3(a)} at tolerance {_pct(t)}" for q, a, t in rep.spent)
+    out = f"The rounds of this stratum so far may spend {_pct3(total)} in all: {each}."
+    if len({t for _, _, t in rep.spent}) > 1:
+        out += (" Their tolerances differ, so the total is not a false-clean chance at any one "
+                "tolerance.")
+    if rep.budget is not None and total > rep.budget * (1 + 1e-12):
+        out += (f" WARNING: that is more than the {_pct3(rep.budget)} the current audit.conf "
+                "allows, because the settings changed between rounds.")
+    return out
 
 
 def estimand(clustered: bool) -> str:
     """What the bound is a bound on."""
     out = ("The bound is on the share of the group's clips in this stratum that would teach "
            "something wrong, and covers the clips in the round's order. A group's order is a "
-           "seeded random shuffle, fixed only once every clip of the group is decided, so the "
-           "first clips checked are a random sample of them. A clip that enters the stratum "
-           "after its group's order is fixed is not covered; a new round covers it. A group "
-           "whose order is checked in full is a census: the exact share for the clips in its "
-           "order, with no bound, and no claim about clips not yet recorded.")
+           "random shuffle, fixed once every clip of the group is decided, by a seed drawn for "
+           "that group at that moment (with audit.draw_seed on), so the first clips checked are "
+           "a random sample of them. If at least the tolerance of the "
+           "clips in the order are wrong, the shuffle leads the checkpoints to call the group "
+           "clean with at most the chance the round may spend, however many clips it has. A "
+           "clip that enters the stratum after its group's order is fixed is not covered; a new "
+           "round covers it. A group whose order is checked in full is a census: the exact share "
+           "for the clips in its order, with no bound, and no claim about clips not yet "
+           "recorded. Each stratum is judged on its own, so several strata may together spend "
+           "a multiple of 1 - conf.")
     if clustered:
         out += (" With clusters, a checkpoint also needs the cluster bootstrap below the "
-                "tolerance, so wrong clips gathered in a few clusters block a clean result.")
+                "tolerance, so wrong clips gathered in a few clusters block a clean result. The "
+                "bootstrap can only block; it adds nothing to the guarantee.")
     return out
 
 
@@ -710,9 +802,11 @@ def report_lines(rep: StratumReport, group_name: Callable[[str], str] = str,
     out = [f"{rep.stratum.label}, round {rep.round_no}: {rep.n_pool} clip(s), "
            f"{rep.n_checked} checked, {rep.n_skipped} skipped."]
     if p.n_audited:
-        line = (f"All groups together: {p.n_flagged} of {p.n_audited} counted as wrong; one-sided "
-                f"{_level(rep.level)} upper bound {_pct(p.upper)}, over the clips each group's "
-                "result rests on")
+        line = (f"All groups together, sample only: {p.n_flagged} of {p.n_audited} counted as "
+                f"wrong; one-sided {_level(rep.level)} Clopper-Pearson figure over the pooled "
+                f"sample {_pct(p.upper)}, read over the clips each group's result rests on, not "
+                "weighted by group size, so it describes those clips and is not a bound on the "
+                "stratum")
         if p.boot is not None:
             line += f"; cluster bootstrap {_level(rep.level)} quantile {_pct(p.boot)}"
         out.append(line + ".")
@@ -760,6 +854,9 @@ def report_lines(rep: StratumReport, group_name: Callable[[str], str] = str,
         out.append(estimand(rep.clustered))
     out.append(checkpoint_rule(rep.rungs, rep.tolerance, rep.conf, rep.false_clean,
                                rep.round_no))
+    total = spent_line(rep)
+    if total:
+        out.append(total)
     if rep.closed:
         if rep.passed:
             out.append("Every group passed: at a checkpoint its bound is below the tolerance, or "
@@ -788,13 +885,30 @@ def report_lines(rep: StratumReport, group_name: Callable[[str], str] = str,
     return out
 
 
-def missed_seconds(counted: Mapping[str, bool],
-                   seconds_of: Callable[[str], float | None]) -> tuple[float, int]:
-    """For rejects: the share of the seconds of the counted clips that lie in a clip counted as
-    wrong, and how many counted clips could not be read (left out of both sums). `counted` is
-    `StratumReport.counted`, so it rests on the same clips as the report."""
+@dataclass(frozen=True)
+class WrongSeconds:
+    """The seconds a stratum's result rests on. `wrong_s` of `counted_s` seconds lie in the
+    `n_wrong` of `n_counted` readable counted clips that count as wrong; `n_unread` counted clips
+    could not be read and are in neither sum. `share` is `wrong_s / counted_s`, NaN when no
+    second was read."""
+
+    share: float
+    wrong_s: float
+    counted_s: float
+    n_wrong: int
+    n_counted: int
+    n_unread: int
+
+
+def wrong_clip_seconds(counted: Mapping[str, bool],
+                       seconds_of: Callable[[str], float | None]) -> WrongSeconds:
+    """How many of the seconds of the counted clips lie in a clip counted as wrong. A wrong clip
+    counts whole, however little of it was missed. `counted` is `StratumReport.counted`, so it
+    rests on the same clips as the report."""
     secs = {k: seconds_of(k) for k in counted}
-    readable = {k: s for k, s in secs.items() if s is not None}
+    readable = {k: float(s) for k, s in secs.items() if s is not None}
     total = sum(readable.values())
     bad = sum(s for k, s in readable.items() if counted[k])
-    return (bad / total if total else float("nan")), len(counted) - len(readable)
+    return WrongSeconds(share=bad / total if total else float("nan"), wrong_s=bad,
+                        counted_s=total, n_wrong=sum(bool(counted[k]) for k in readable),
+                        n_counted=len(readable), n_unread=len(counted) - len(readable))

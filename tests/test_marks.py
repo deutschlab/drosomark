@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 
 import numpy as np
 import pytest
 
+from drosomark._io import is_lock_file
 from drosomark.config import load_config
 from drosomark.protocol import marks as mk
 from drosomark.schema import LabelClass, LabelSchema
@@ -376,7 +378,7 @@ def test_a_failed_write_leaves_no_tmp_file_behind(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "replace", refuse)
     with pytest.raises(PermissionError):
         mk.write_marks(_marks(), p)
-    assert list(tmp_path.iterdir()) == []
+    assert [f for f in tmp_path.iterdir() if not is_lock_file(f)] == []
 
 
 def test_the_fingerprint_changes_when_the_file_does(tmp_path):
@@ -423,7 +425,110 @@ def test_commit_undoes_the_edit_in_memory_when_the_write_fails(tmp_path, monkeyp
     with pytest.raises(OSError):
         mk.commit_edit(m, ("pulse", (100, 2), (150, 2)), p, fp)
     assert m.points["pulse"] == [(100, 2)] and mk.fingerprint(p) == fp
-    assert sorted(f.name for f in tmp_path.iterdir()) == ["a.csv"]
+    assert sorted(f.name for f in tmp_path.iterdir() if not is_lock_file(f)) == ["a.csv"]
+
+
+def _race(tmp_path, monkeypatch, write):
+    """Two tabs that both read the same file, each held after its stale check until the other has
+    passed its own, then let go. Returns each tab's result (a fingerprint or the error)."""
+    p = tmp_path / "c_annotations.csv"
+    fp0 = mk.write_marks(new(), p)
+    tabs = {"A": read(p), "B": read(p)}
+    gate = threading.Barrier(2, timeout=2)
+    real = mk.apply_edit
+
+    def held(marks, edit):
+        try:
+            gate.wait()
+        except threading.BrokenBarrierError:
+            pass                    # the other tab is held by the lock: that is the point
+        real(marks, edit)
+
+    monkeypatch.setattr(mk, "apply_edit", held)
+    res = {}
+
+    def go(name, n):
+        try:
+            res[name] = write(tabs[name], ("pulse", None, (n, 0)), p, fp0)
+        except Exception as exc:                    # noqa: BLE001 - the result is the error
+            res[name] = exc
+
+    ts = [threading.Thread(target=go, args=("A", 100)),
+          threading.Thread(target=go, args=("B", 200))]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    return p, res
+
+
+def test_two_tabs_saving_one_clip_never_both_succeed(tmp_path, monkeypatch):
+    p, res = _race(tmp_path, monkeypatch, mk.commit_edit)
+    ok = [v for v in res.values() if isinstance(v, str)]
+    stale = [v for v in res.values() if isinstance(v, mk.StaleFileError)]
+    assert len(ok) == 1 and len(stale) == 1, res
+    # The one that says saved is the one in the file, and its fingerprint is the file's.
+    assert ok[0] == mk.fingerprint(p)
+    assert len(read(p).points["pulse"]) == 1
+
+
+def test_two_writers_checking_one_fingerprint_never_both_write(tmp_path, monkeypatch):
+    def write(marks, edit, p, fp):
+        mk.apply_edit(marks, edit)
+        return mk.write_marks(marks, p, expected_fingerprint=fp)
+
+    # Here the barrier sits before the write's own check, so both reach the check; the lock
+    # still lets only one pass it.
+    p, res = _race(tmp_path, monkeypatch, write)
+    assert sorted(type(v).__name__ for v in res.values()) == ["StaleFileError", "str"], res
+
+
+def test_the_returned_fingerprint_is_of_the_bytes_written_not_a_re_read(tmp_path, monkeypatch):
+    p = tmp_path / "a.csv"
+    m = _marks()
+    want = mk.sha256_of(mk.marks_bytes(m))
+    monkeypatch.setattr(mk, "fingerprint", lambda path: "re-read")
+    assert mk.write_marks(m, p) == want
+
+
+@pytest.mark.parametrize("name", ["null", "nan", "na"])
+def test_a_class_named_like_a_missing_value_reads_back(tmp_path, name):
+    schema = LabelSchema((LabelClass(name, "point", "P", 0.03125, "#000000"),
+                          LabelClass("sine", "interval", "S", 0.125, "#2ca02c")))
+    m = new(schema=schema)
+    m.add_point(name, 100, 1)
+    p = tmp_path / "a.csv"
+    mk.write_marks(m, p)
+    assert read(p, schema=schema).points[name] == [(100, 1)]
+    assert set(mk.read_annotation(p, schema)["name"]) == {name}
+    assert mk.marked_classes(p, schema) == {name}
+
+
+@pytest.mark.parametrize("body, match", [
+    ("pulse,0.00005,0.00005,0\n", "not on the sample grid"),
+    ("pulse,1.0,1.0,0\n", "outside the clip"),
+    ("sine,0.5,1.0001,0\n", "runs outside the clip"),
+    ("pulse,-0.1,-0.1,0\n", "before the clip"),
+])
+def test_read_annotation_given_the_clip_refuses_marks_off_it(tmp_path, body, match):
+    p = tmp_path / "a.csv"
+    p.write_text(HEADER + body)
+    mk.read_annotation(p, SCHEMA)                       # without the clip: accepted
+    with pytest.raises(ValueError, match=match):
+        mk.read_annotation(p, SCHEMA, fs=FS, n_samples=FS)
+
+
+def test_read_annotation_given_the_clip_accepts_its_last_sample_and_a_full_interval(tmp_path):
+    p = tmp_path / "a.csv"
+    p.write_text(HEADER + f"pulse,{(FS - 1) / FS},{(FS - 1) / FS},0\nsine,0.0,1.0,0\n")
+    assert len(mk.read_annotation(p, SCHEMA, fs=FS, n_samples=FS)) == 2
+
+
+def test_read_annotation_reads_the_bytes_given_not_the_file(tmp_path):
+    p = tmp_path / "a.csv"
+    p.write_text(HEADER)
+    got = mk.read_annotation(p, SCHEMA, data=(HEADER + "pulse,0.1,0.1,0\n").encode())
+    assert list(got["name"]) == ["pulse"]
 
 
 @pytest.mark.parametrize("key", ["", "a/b", "..", "a\\b"])
@@ -579,6 +684,35 @@ def test_a_mark_before_the_clip_is_refused_on_load_without_a_clip_length(tmp_pat
         read(_file(tmp_path, row + "\n"))
 
 
+def test_a_mark_one_sample_before_the_clip_is_refused_by_the_scoring_reader(tmp_path):
+    p = tmp_path / "k_annotations.csv"
+    p.write_bytes(b"name,start_seconds,stop_seconds,channel\npulse,-0.0001,-0.0001,0\n")
+    with pytest.raises(ValueError, match="before the clip's first sample"):
+        mk.read_annotation(p, SCHEMA, fs=10_000)
+
+
+def test_writers_of_one_folder_share_one_lock(tmp_path):
+    import threading
+    import time
+    p = tmp_path / "a1" / "k_annotations.csv"
+    held, when = threading.Event(), {}
+
+    def hold():
+        with mk.folder_lock(p.parent):
+            held.set()
+            time.sleep(0.3)
+            when["released"] = time.monotonic()
+
+    t = threading.Thread(target=hold)
+    t.start()
+    held.wait(5)
+    mk.write_marks(new(), p)
+    done = time.monotonic()
+    t.join(5)
+    assert done >= when["released"]
+    assert [f.name for f in p.parent.iterdir() if f.name.endswith(".lock")] == [".marks.lock"]
+
+
 def test_a_negative_sample_is_refused_when_added():
     with pytest.raises(ValueError, match="before the clip's first sample"):
         new().add_point("pulse", -1, 0)
@@ -615,3 +749,10 @@ def test_the_scoring_reader_refuses_a_channel_past_a_known_count(tmp_path):
 
 def test_an_interval_keeps_its_length_in_the_scoring_reader(tmp_path):
     assert len(mk.read_annotation(_file(tmp_path, "sine,0.1,0.4,0\n"), SCHEMA)) == 1
+
+
+def test_a_zero_length_interval_is_refused_by_the_scoring_reader(tmp_path):
+    p = tmp_path / "k_annotations.csv"
+    p.write_bytes(b"name,start_seconds,stop_seconds,channel\nsine,0.2,0.2,0\n")
+    with pytest.raises(ValueError, match="covers no time"):
+        mk.read_annotation(p, SCHEMA)

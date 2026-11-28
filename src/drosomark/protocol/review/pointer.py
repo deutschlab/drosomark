@@ -20,15 +20,17 @@ from collections.abc import Mapping, Sequence
 import numpy as np
 
 from drosomark.config import Config
-from drosomark.display import band_envelope
+from drosomark.display import band_envelope, constant_runs
 
 
 def pointer_settings(cfg: Config) -> dict:
-    """`review.unmarked_pointer` with the two bands and the filter order added."""
+    """`review.unmarked_pointer` with the two bands, the filter order and `review.dropout_min_s`
+    added."""
     r = cfg["review"]
     env = r["envelope"]
     return {**r["unmarked_pointer"], "interval_band_hz": tuple(env["interval_band_hz"]),
-            "point_band_hz": tuple(env["point_band_hz"]), "butter_n": int(env["butter_n"])}
+            "point_band_hz": tuple(env["point_band_hz"]), "butter_n": int(env["butter_n"]),
+            "dropout_min_s": float(r["dropout_min_s"])}
 
 
 def _n(seconds: float, fs: int) -> int:
@@ -46,16 +48,25 @@ def _env(x: np.ndarray, fs: int, band: Sequence[float], order: int, smooth: int)
                          max(1, smooth))[:, 0]
 
 
+def dropout_mask(x: np.ndarray, fs: int, s: Mapping, reach: int = 0) -> np.ndarray:
+    """Where `x` holds one value for `dropout_min_s` or longer, widened by `reach` samples each
+    side: a dropout or a padded stretch, whose envelope says nothing about the clip's floor."""
+    return constant_runs(np.asarray(x), max(2, _n(s["dropout_min_s"], fs)), reach)
+
+
 def floor_trace(x: np.ndarray, fs: int, s: Mapping) -> tuple[np.ndarray, np.ndarray]:
     """(times s, interval-band envelope over the clip's own floor), with `edge_trim_s` cut from
-    each end. Both empty when the clip is too short or holds a non-finite sample."""
+    each end. The floor leaves out dropouts (`dropout_mask`) and `smooth_s` around them, so a
+    dropout does not pull it down. Both empty when the clip is too short or holds a non-finite
+    sample."""
     trim = _n(s["edge_trim_s"], fs)
     x = np.asarray(x, dtype=np.float64)
     if len(x) <= 2 * trim + _n(s["min_run_s"], fs) or not np.isfinite(x).all():
         return np.empty(0), np.empty(0)
-    env = _env(x - x.mean(), fs, s["interval_band_hz"], s["butter_n"],
-               _n(s["smooth_s"], fs))[trim:len(x) - trim]
-    floor = np.percentile(env, s["floor_percentile"])
+    smooth = _n(s["smooth_s"], fs)
+    env = _env(x - x.mean(), fs, s["interval_band_hz"], s["butter_n"], smooth)[trim:len(x) - trim]
+    live = ~dropout_mask(x, fs, s, smooth)[trim:len(x) - trim]
+    floor = np.percentile(env[live], s["floor_percentile"]) if live.any() else 0.0
     t = (np.arange(len(env)) + trim) / fs
     return t, (env / floor if floor > 0 else np.zeros_like(env))
 

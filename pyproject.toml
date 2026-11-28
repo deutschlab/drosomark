@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "drosomark"
 version = "0.0.1"
-description = "Hand-marking and proposal-review tools for multichannel Drosophila song recordings, with a measured error rate and a versioned marking protocol."
+description = "Hand-marking and proposal-review tools for multichannel Drosophila song recordings, with a binomial spot-check of reviewed clips and a versioned marking protocol."
 readme = "README.md"
 requires-python = ">=3.11"
 keywords = ["annotation", "bioacoustics", "drosophila", "courtship song", "audio segmentation",
@@ -16,6 +16,7 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Operating System :: OS Independent",
     "Topic :: Scientific/Engineering :: Bio-Informatics",
     "Topic :: Multimedia :: Sound/Audio :: Analysis",
@@ -34,17 +35,20 @@ Repository = "https://github.com/deutschlab/drosomark"
 drosomark = "drosomark.cli:main"
 
 [project.optional-dependencies]
-app = ["streamlit>=1.56", "altair>=5.0", "matplotlib>=3.8"]
+app = ["streamlit>=1.56", "altair>=5.0"]
 hdf5 = ["h5py>=3.10"]
-dev = ["pytest>=8.0", "ruff>=0.5"]
+dev = ["pytest>=8.0", "ruff>=0.17,<0.18"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/drosomark"]
+exclude = ["src/drosomark/examples/*/annotations/", "src/drosomark/examples/*/review/",
+           "src/drosomark/examples/*/returns/", "**/__pycache__/"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src/", "docs/", "examples/", "scripts/", "tests/", "README.md", "pyproject.toml"]
-exclude = ["examples/*/annotations/", "examples/*/review/", "examples/*/returns/",
-           "**/__pycache__/"]
+include = ["src/", "docs/", "scripts/", "tests/", ".github/workflows/", "README.md",
+           "pyproject.toml", "CITATION.cff", ".gitattributes", ".gitignore"]
+exclude = ["src/drosomark/examples/*/annotations/", "src/drosomark/examples/*/review/",
+           "src/drosomark/examples/*/returns/", "**/__pycache__/"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -27,6 +27,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -37,16 +38,25 @@ from datetime import UTC, datetime
 from importlib import resources
 from pathlib import Path
 
+import numpy as np
 import yaml
 
 from drosomark import __version__
+from drosomark._io import is_lock_file
 from drosomark.config import Config, default_config_text, load_config
 from drosomark.protocol.convention import configured_convention, stamp_from_config
+from drosomark.protocol.gold import clip_origins, export_gold, read_gold_export
 from drosomark.protocol.ledger import (
+    ANNOTATION_SHA256,
+    CHANGED,
+    CLASS_SEPARATOR,
+    CURRENT,
     REVIEW_LEDGER,
+    UNVERIFIED,
     SignOffRefused,
     read_ledger_from_config,
     sign_off_from_config,
+    sign_off_state,
 )
 from drosomark.protocol.marks import (
     ANNOTATION_SUFFIX,
@@ -66,7 +76,12 @@ from drosomark.protocol.queue import (
     queue_text,
     read_queue,
 )
-from drosomark.protocol.returns import PACK_STAMP, package_return
+from drosomark.protocol.returns import (
+    collect_return,
+    make_handout,
+    new_pack_stamp,
+    package_return,
+)
 from drosomark.protocol.review.candidates import (
     CANDIDATES_FILE,
     CHANNEL_COLUMN,
@@ -74,7 +89,14 @@ from drosomark.protocol.review.candidates import (
     PROPOSALS_DIR,
     PROPOSALS_SUFFIX,
 )
-from drosomark.readers import load_clip, registered_extensions
+from drosomark.protocol.score import cluster_bootstrap, point_offsets, score_pairs, totals
+from drosomark.readers import (
+    import_readers,
+    load_clip,
+    reader_for,
+    registered_extensions,
+)
+from drosomark.stats.bootstrap import MIN_CLUSTERS
 
 CONFIG_FILE = "config.yaml"
 CLIPS_DIR = "clips"
@@ -83,7 +105,7 @@ README_FILE = "README.txt"
 RETURNS_DIR = "returns"
 PRACTICE_MARKER = "PRACTICE.txt"   # a folder holding this file is a practice set
 ANSWERS_FILE = "answers.csv"       # the practice set's true marks
-APP_EXTRA = 'pip install "drosomark[app]"'
+APP_EXTRA = 'python -m pip install ".[app]" in the drosomark folder'
 # How many clip keys a progress line lists before it says "and N more".
 SHOWN = 5
 
@@ -129,6 +151,10 @@ def _load(path: Path | None) -> Config:
         except (KeyError, TypeError, ValueError) as exc:
             msg = exc.args[0] if isinstance(exc, KeyError) and exc.args else exc
             raise Refused(f"{where}: {msg}") from exc
+        try:
+            import_readers(cfg["readers"], None if path is None else path.parent)
+        except ValueError as exc:
+            raise Refused(f"{where}: {exc}") from exc
     for w in caught:
         print(f"warning: {w.message}", file=sys.stderr)
     return cfg
@@ -155,15 +181,17 @@ def unknown_id(role: str, given: str, roster: Sequence[str]) -> str:
             f"{', '.join(roster)}. Check --{role}, or add the id to the settings.")
 
 
-def clip_files(project: Path) -> dict[str, Path]:
-    """`{clip_key: file}` for every clip in `<project>/clips`, by the registered readers' suffixes.
+def clip_files(project: Path, folder: Path | None = None) -> dict[str, Path]:
+    """`{clip_key: file}` for every clip in `<project>/clips` (or in `folder`), by the registered
+    readers' suffixes.
 
     Hidden files are skipped. Two files for one key, two keys that differ only in case, and a
     name that cannot be a clip key are refused.
     """
-    folder = project / CLIPS_DIR
+    folder = project / CLIPS_DIR if folder is None else folder
     if not folder.is_dir():
-        raise Refused(f"{project} has no {CLIPS_DIR}/ folder, so it holds no clips.")
+        raise Refused(f"{project} has no {CLIPS_DIR}/ folder, so it holds no clips."
+                      if folder == project / CLIPS_DIR else f"{folder} is not a folder.")
     known = set(registered_extensions())
     out: dict[str, Path] = {}
     for f in sorted(folder.iterdir()):
@@ -315,6 +343,22 @@ def _starter_config(annotators: list[str]) -> str:
     return line.sub(lambda m: m.group(1) + "[" + ", ".join(annotators) + "]" + m.group(2), text)
 
 
+def review_starter_config(annotators: list[str]) -> str:
+    """The config `init --review` writes: the starter config with training gates on, so a
+    stratum's clips train only once it is clean. The gates hold every rejected clip and every
+    `absent:<class>` stratum of the default classes; turning a gate off is a choice to write."""
+    text = _starter_config(annotators)
+    names = load_config().schema.names
+    gates = {"hold_strata": "[" + ", ".join(f"absent:{c}" for c in names) + "]",
+             "hold_rejects": "true"}
+    for key, value in gates.items():
+        line = re.compile(rf"^(  {key}: )\S+(.*)$", re.MULTILINE)
+        if len(line.findall(text)) != 1:
+            raise RuntimeError(f"the packaged default.yaml has no single `{key}:` line")
+        text = line.sub(lambda m, v=value: m.group(1) + v + m.group(2), text, count=1)
+    return text
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     root = Path(args.dir).expanduser()
     if root.exists() and not root.is_dir():
@@ -328,7 +372,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     if len(set(ids)) != len(ids):
         raise Refused(f"--annotators repeats an id: {ids}")
     if args.review:
-        files = {CONFIG_FILE: _starter_config(ids), CANDIDATES_FILE: "clip_key\n",
+        files = {CONFIG_FILE: review_starter_config(ids), CANDIDATES_FILE: "clip_key\n",
                  README_FILE: review_readme(ids)}
         folders = [CLIPS_DIR, PROPOSALS_DIR]
     else:
@@ -387,9 +431,10 @@ def marking_started(project: Path) -> str | None:
     if ann.is_dir():
         for folder in sorted(p for p in ann.iterdir() if p.is_dir()):
             files = sorted(f for f in folder.rglob("*")
-                           if f.is_file() and not f.name.startswith("."))
+                           if f.is_file() and not f.name.startswith(".") and not is_lock_file(f))
             if files:
-                return f"{folder} holds files (e.g. {files[0].name})"
+                return (f"{folder.relative_to(project).as_posix()} holds files (e.g. "
+                        f"{files[0].name})")
     return None
 
 
@@ -421,8 +466,12 @@ def cmd_queue(args: argparse.Namespace) -> int:
         raise Refused(f"{project / CLIPS_DIR} holds no clip file. Put one file per clip there, "
                       f"ending in {', '.join(registered_extensions())}, then run this again.")
     known = set(registered_extensions())
+    # A reader's sidecar, such as the rate file beside a .npy clip, belongs to its clip.
+    sidecars = {side(f).name for f in clips.values()
+                if (side := getattr(reader_for(f), "sidecar_path", None)) is not None}
     skipped = sorted(f.name for f in (project / CLIPS_DIR).iterdir() if f.is_file()
-                     and not f.name.startswith(".") and f.suffix.lower() not in known)
+                     and not f.name.startswith(".") and f.suffix.lower() not in known
+                     and f.name not in sidecars)
     if skipped:
         print(f"warning: {len(skipped)} file(s) in {CLIPS_DIR}/ have no reader and are left out "
               f"of the queue (e.g. {skipped[0]}).", file=sys.stderr)
@@ -523,7 +572,7 @@ def cmd_mark(args: argparse.Namespace) -> int:
 
 
 def _check_app_modules(what: str) -> None:
-    for module in ("streamlit", "altair", "matplotlib"):
+    for module in ("streamlit", "altair"):
         if importlib.util.find_spec(module) is None:
             raise Refused(f"{what} needs {module}, which is not installed for "
                           f"{sys.executable}. Install it with: {APP_EXTRA}")
@@ -544,6 +593,11 @@ def cmd_review(args: argparse.Namespace) -> int:
     path = config_path(args.config, project)
     cfg = _load(path)
     reviewer = _annotator(args.reviewer, cfg, "--reviewer")
+    if (project / ANNOTATIONS_DIR / REVIEW_LEDGER).is_file():
+        raise Refused(f"{project} is a marking project: it holds "
+                      f"{ANNOTATIONS_DIR}/{REVIEW_LEDGER}. A review project is a separate folder, "
+                      "so hand marks and reviewed proposals never share a folder. Start one with "
+                      "`drosomark init --review`.")
     if not (project / CANDIDATES_FILE).is_file():
         raise Refused(f"{project} has no {CANDIDATES_FILE}, so there is nothing to review. It "
                       "lists the clips to review, one clip_key per row.")
@@ -568,30 +622,8 @@ def audit_report_lines(cfg: Config, project: Path, show_groups: bool = False) ->
     its first checkpoint, and a group column listed in `audit.blind_columns` is named `group 1`,
     `group 2`, ... `show_groups` names every group and shows each one's result throughout.
     """
-    from drosomark.protocol.review.audit import report_lines
-    from drosomark.protocol.review.training import STATUS_WORDS
-
     rp, rs = _open_review(cfg, project)
-    out = [f"review of {project}: {len(rp.cands.keys)} candidate(s), {len(rs.decisions)} with a "
-           f"live decision, {len(rs.verdicts)} with a live spot-check verdict"]
-    if rs.stale_decisions or rs.stale_verdicts:
-        out.append(f"ignored as stale: {rs.stale_decisions} decision(s) and {rs.stale_verdicts} "
-                   "verdict(s) made on files that have since changed")
-    for stratum in rp.strata():
-        rep = rp.report(stratum, rs)
-        if not rep.n_pool:
-            continue
-        out.append("")
-        name = rp.group_name(reveal=show_groups, cands=rp.view(stratum, rs))
-        out += report_lines(rep, name, reveal_open=show_groups)
-    table = rp.training_table(rs)
-    counts = table["status"].value_counts()
-    out.append("")
-    out.append("training: " + ", ".join(f"{int(counts.get(s, 0))} {w}"
-                                        for s, w in STATUS_WORDS.items()))
-    out.append(f"{int(table['trains'].sum())} clip(s) train (accepted and negative).")
-    out += rp.gate_lines(rs)
-    return out
+    return rp.audit_lines(rs, show_groups)
 
 
 def _open_review(cfg: Config, project: Path):
@@ -632,21 +664,35 @@ def cmd_export(args: argparse.Namespace) -> int:
     rp, rs = _open_review(cfg, project)
     manifest = rp.export_training(Path(args.out).expanduser(), rs)
     with manifest.open(encoding="utf-8", newline="") as f:
-        n = sum(1 for _ in csv.reader(f)) - 1
-    print(f"exported {n} clip(s) that train to {manifest.parent}, listed in {manifest.name}.")
+        rows = list(csv.DictReader(f))
+    n = sum(r["trains"] == "True" for r in rows)
+    for line in rp.gate_lines(rs) + rp.unclean_lines(rs, rp.training_table(rs)):
+        print(line)
+    print(f"exported {n} clip(s) that train to {manifest.parent}; {manifest.name} lists all "
+          f"{len(rows)} candidate(s), with a trains column.")
     return EXIT_OK
 
 
 # --------------------------------------------------------------------------------- sign-off
 
-def _rate_of(clips: dict[str, Path], cfg: Config) -> Callable[[str], int]:
-    def rate(key: str) -> int:
-        try:
-            return load_clip(clips[key], cfg.n_channels)[1]
-        except (OSError, ValueError) as exc:
-            raise SignOffRefused(f"cannot read clip {key} to find its sample rate: {exc} "
-                                 "Nothing was written.") from exc
-    return rate
+def _clip_shape(clips: dict[str, Path], cfg: Config
+                ) -> tuple[Callable[[str], int], Callable[[str], int], Callable[[str], str]]:
+    """Functions giving each clip's sample rate, length in samples and file sha256, each clip
+    read once."""
+    seen: dict[str, tuple[int, int, str]] = {}
+
+    def shape(key: str) -> tuple[int, int, str]:
+        if key not in seen:
+            try:
+                sha = hashlib.sha256(clips[key].read_bytes()).hexdigest()
+                data, fs = load_clip(clips[key], cfg.n_channels)
+            except (OSError, ValueError) as exc:
+                raise SignOffRefused(f"cannot read clip {key} to find its sample rate and length: "
+                                     f"{exc} Nothing was written.") from exc
+            seen[key] = (fs, int(data.shape[0]), sha)
+        return seen[key]
+
+    return (lambda k: shape(k)[0]), (lambda k: shape(k)[1]), (lambda k: shape(k)[2])
 
 
 def _check_strays(project: Path, ann_dir: Path, keys: Sequence[str], cfg: Config) -> None:
@@ -693,10 +739,11 @@ def cmd_sign_off(args: argparse.Namespace) -> int:
     ann_dir = project / ANNOTATIONS_DIR / annotator
     known = [k for k in args.clips if k in clips]
     _check_strays(project, ann_dir, known, cfg)
+    rate, samples, audio = _clip_shape(clips, cfg)
     result = sign_off_from_config(
         cfg, project / ANNOTATIONS_DIR / REVIEW_LEDGER, annotator, args.clips,
         queue_path=project / QUEUE_FILE, clip_set=clips, annotator_dir=ann_dir,
-        clip_rate=_rate_of(clips, cfg), classes=args.classes,
+        clip_rate=rate, clip_samples=samples, clip_sha256=audio, classes=args.classes,
         convention_version=args.convention_version)
     lines = result.lines()
     print("\n".join(lines[:-1]))
@@ -761,7 +808,19 @@ def cmd_progress(args: argparse.Namespace) -> int:
                   f"convention than {now} (e.g. {r['clip_key']}, version "
                   f"{r['convention_version'] or 'none'!r}). They are not counted below. Do not "
                   "edit or delete the ledger; ask before marking more.", file=sys.stderr)
-        current = set(rows.loc[same, "clip_key"])
+        states = {k: sign_off_state(r, annotation_path(ann_dir, k))
+                  for k, r in rows[same].set_index("clip_key", drop=False).iterrows()}
+        changed = [k for k in assigned if states.get(k) == CHANGED]
+        unverified = [k for k in assigned if states.get(k) == UNVERIFIED]
+        if changed:
+            print(f"warning: {len(changed)} signed-off clip(s) were changed after their sign-off "
+                  f"and are not counted below: {_listed(changed)}. Check each one and sign it "
+                  "off again.", file=sys.stderr)
+        if unverified:
+            print(f"warning: {len(unverified)} sign-off(s) record no annotation_sha256, so "
+                  f"whether their marks changed since cannot be told: {_listed(unverified)}. "
+                  "They are counted below; sign them off again to record it.", file=sys.stderr)
+        current = {k for k, v in states.items() if v in (CURRENT, UNVERIFIED)}
     done = [k for k in assigned if k in current]
     left = [k for k in assigned if k not in current]
 
@@ -805,7 +864,7 @@ def cmd_pack(args: argparse.Namespace) -> int:
         raise Refused(f"--annotator: {exc}") from exc
     check_queue(project)
     out = Path(args.out).expanduser() if args.out else project / RETURNS_DIR
-    stamp = datetime.now(UTC).strftime(PACK_STAMP)
+    stamp = new_pack_stamp(out, annotator)
     archive, names = package_return(project / ANNOTATIONS_DIR / annotator,
                                     project / ANNOTATIONS_DIR / REVIEW_LEDGER, out, annotator,
                                     stamp)
@@ -814,6 +873,456 @@ def cmd_pack(args: argparse.Namespace) -> int:
           f"{ANNOTATIONS_DIR}/{annotator}/" + (" and your sign-off rows" if n_rows else
                                                " (no sign-off rows yet)"))
     print(f"send this file back: {archive}")
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------------- handout
+
+def cmd_handout(args: argparse.Namespace) -> int:
+    project = _project(args.dir)
+    cfg = _load(config_path(args.config, project))
+    annotator = _annotator(args.annotator, cfg)
+    check_queue(project)
+    try:
+        h = make_handout(project, annotator, Path(args.out), cfg)
+    except ValueError as exc:
+        raise Refused(str(exc)) from exc
+    print(f"wrote a hand-out for {annotator} to {Path(args.out).expanduser()}, holding only:")
+    print(f"  {len(h.clips)} clip file(s) from {CLIPS_DIR}/")
+    for label, paths in (("settings, convention and queue", h.settings),
+                         ("reader modules", h.readers), ("notes", h.texts)):
+        if paths:
+            print(f"  {label}: {', '.join(paths)}")
+    print(f"  {len(h.marks)} file(s) from {ANNOTATIONS_DIR}/{annotator}/ and "
+          f"{h.ledger_rows} of {annotator}'s own sign-off row(s)")
+    return EXIT_OK
+
+
+# ------------------------------------------------------------------------------ gold-export
+
+def cmd_gold_export(args: argparse.Namespace) -> int:
+    project = _project(args.dir)
+    cfg = _load(config_path(args.config, project))
+    try:
+        man = export_gold(project, cfg, Path(args.out).expanduser())
+    except ValueError as exc:
+        raise Refused(str(exc)) from exc
+    every = CLASS_SEPARATOR.join(cfg.schema.names)
+    part = man[man["classes_examined"] != every]
+    print(f"exported {len(man)} signed-off file(s) of {man['clip_key'].nunique()} clip(s) by "
+          f"{man['annotator'].nunique()} annotator(s) to {Path(args.out).expanduser()}, listed in "
+          "manifest.csv.")
+    if len(part):
+        print(f"{len(part)} of them were signed off for some classes only (e.g. "
+              f"{part['clip_key'].iloc[0]}: {part['classes_examined'].iloc[0]}); they hold only "
+              "those classes' marks, and classes_examined says which.")
+    _saved_lines(man)
+    return EXIT_OK
+
+
+def _saved_lines(man) -> None:
+    """Say how many gold files the marking app's log does not show it saving."""
+    not_app = man[man["saved_by_app"] != "true"]
+    if len(not_app):
+        empty = int((not_app["header_only"] == "true").sum())
+        print(f"warning: {len(not_app)} gold file(s) were not saved by the marking app as "
+              f"signed off (e.g. {not_app['clip_key'].iloc[0]} ({not_app['annotator'].iloc[0]})); "
+              f"{empty} of them are header-only files written at sign-off. The rest were written "
+              "or changed outside the app.", file=sys.stderr)
+
+
+# ------------------------------------------------------------------------- agreement, score
+
+def _fmt(x: object) -> str:
+    return "n/a" if x is None or x != x else f"{float(x):.3f}"
+
+
+def score_lines(tot, ref: str, other: str, tol_ms: float, min_iou: float) -> list[str]:
+    """One line per class of a `totals` frame, counts first."""
+    out = []
+    for _, r in tot.iterrows():
+        head = f"{r['class']} ({r['kind']}, {r['clips']} clip(s)):"
+        if r["kind"] == "point":
+            out.append(f"{head} {r['n_ref']} {ref}, {r['n_other']} {other}, {r['matched']} "
+                       f"matched within {tol_ms:g} ms; recall {_fmt(r['recall'])}, precision "
+                       f"{_fmt(r['precision'])}, F1 {_fmt(r['f1'])}")
+        else:
+            out.append(f"{head} {r['ref_s']:.3f} s {ref}, {r['other_s']:.3f} s {other}, "
+                       f"{r['overlap_s']:.3f} s both; frame recall {_fmt(r['frame_recall'])}, "
+                       f"precision {_fmt(r['frame_precision'])}, F1 {_fmt(r['frame_f1'])}. "
+                       f"Bouts: {r['n_ref']} {ref}, {r['n_other']} {other}, {r['matched']} "
+                       f"matched at IoU >= {min_iou:g}; recall {_fmt(r['recall'])}, precision "
+                       f"{_fmt(r['precision'])}, F1 {_fmt(r['f1'])}")
+    return out
+
+
+def _tolerances(args: argparse.Namespace, sc: dict) -> tuple[float, float]:
+    tol = sc["point_tol_ms"] if args.tol_ms is None else args.tol_ms
+    iou = sc["bout_min_iou"] if args.min_iou is None else args.min_iou
+    if not (tol == tol and 0 <= tol < float("inf")):
+        raise Refused(f"--tol-ms must be a number >= 0, got {tol!r}")
+    if not 0 < iou <= 1:
+        raise Refused(f"--min-iou must lie in (0, 1], got {iou!r}")
+    return float(tol), float(iou)
+
+
+def _new_out(out: str | None) -> Path | None:
+    """The `--out` file, refused before anything is computed when it exists or its folder does
+    not."""
+    if out is None:
+        return None
+    path = Path(out).expanduser()
+    if path.exists():
+        raise Refused(f"{path} already exists; the per-clip scores are never written over it. "
+                      "Nothing was computed.")
+    if not path.parent.is_dir():
+        raise Refused(f"{path.parent} is not a folder, so {path.name} cannot be written there. "
+                      "Nothing was computed.")
+    return path
+
+
+def _write_scores(per_clip, path: Path | None) -> None:
+    if path is None:
+        return
+    with path.open("x", encoding="utf-8", newline="\n") as f:
+        per_clip.to_csv(f, index=False, lineterminator="\n")
+    print(f"per-clip counts and scores: {path}")
+
+
+def _settings_line(tol_ms: float, min_iou: float, where: str) -> str:
+    return f"settings: points match within {tol_ms:g} ms, bouts at IoU >= {min_iou:g} ({where})"
+
+
+def _with_origins(per_clip, origins) -> object:
+    """`per_clip` with each clip's `recording` and `group` (blank when unknown)."""
+    if origins is None or not len(per_clip):
+        return per_clip.assign(recording="", group="")
+    o = origins.set_index("clip_key")
+    return per_clip.assign(recording=per_clip["clip_key"].map(o["recording"]).fillna(""),
+                           group=per_clip["clip_key"].map(o["group"]).fillna(""))
+
+
+def _report(per_clip, pairs, cfg: Config, sc: dict, args: argparse.Namespace, ref: str,
+            other: str, tol_ms: float, min_iou: float) -> None:
+    """Print the totals, the units they rest on, per-group totals, point offsets and, with
+    --boot-by, a cluster bootstrap."""
+    print("\n".join(score_lines(totals(per_clip), ref, other, tol_ms, min_iou)))
+    clips = per_clip.drop_duplicates("clip_key")
+    for col, label in (("recording", "recording(s)"), ("group", "group(s)")):
+        known = clips.loc[clips[col] != "", col]
+        unknown = len(clips) - len(known)
+        tail = f"; {unknown} clip(s) list none" if unknown and len(known) else ""
+        print(f"{known.nunique() if len(known) else 'no'} {label}"
+              + ("" if len(known) else " known (clips.csv lists none)") + tail)
+    groups = sorted(set(clips["group"]) - {""})
+    if len(groups) > 1:
+        print("per group (descriptive; clips of one group are not independent):")
+        for g in groups:
+            sub = per_clip[per_clip["group"] == g]
+            for line in score_lines(totals(sub), ref, other, tol_ms, min_iou):
+                print(f"  {g}: {line}")
+    off = point_offsets(pairs, cfg.schema, tol_ms / 1000.0)
+    for name, d in off.items():
+        if len(d):
+            q1, med, q3 = np.percentile(d * 1000.0, [25, 50, 75])
+            print(f"{name}: signed offset {other} - {ref} of {len(d)} matched pair(s): median "
+                  f"{med:+.3f} ms, IQR {q1:+.3f} to {q3:+.3f} ms")
+    if args.boot_by is None:
+        return
+    n_boot = sc["boot_n"] if args.boot_n is None else args.boot_n
+    seed, conf = int(sc["boot_seed"]), float(sc["boot_conf"])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            boot = cluster_bootstrap(per_clip, args.boot_by, n_boot, seed, conf)
+        except ValueError as exc:
+            raise Refused(f"--boot-by {args.boot_by}: {exc}") from exc
+    n_clusters = int(per_clip[args.boot_by].nunique())
+    note = (f"; descriptive only: fewer than {MIN_CLUSTERS} clusters, so the interval "
+            "undercovers" if n_clusters < MIN_CLUSTERS else "")
+    print(f"cluster bootstrap over {n_clusters} {args.boot_by}(s), {n_boot} replicates, seed "
+          f"{seed}, {conf:.0%} percentile intervals of the summed ratios{note}:")
+    for _, r in boot.iterrows():
+        print(f"  {r['class']} {r['score']}: {_fmt(r['value'])} [{_fmt(r['lo'])}, "
+              f"{_fmt(r['hi'])}]")
+
+
+def _parse_marks(data: bytes, where: Path, cfg: Config):
+    try:
+        return read_annotation(where, cfg.schema, data=data)
+    except ValueError as exc:
+        raise Refused(str(exc)) from exc
+
+
+def cmd_agreement(args: argparse.Namespace) -> int:
+    project = _project(args.dir)
+    cfg = _load(config_path(args.config, project))
+    a, b = _annotator(args.a, cfg, "--a"), _annotator(args.b, cfg, "--b")
+    if a == b:
+        raise Refused("--a and --b name the same annotator.")
+    out = _new_out(args.out)
+    tol_ms, min_iou = _tolerances(args, cfg["score"])
+    person_of = cfg["assignment"]["person_of"]
+    same_person = person_of.get(a, a) == person_of.get(b, b)
+    led = read_ledger_from_config(cfg, project / ANNOTATIONS_DIR / REVIEW_LEDGER)
+    if led is None:
+        raise Refused(f"{project} has no sign-off ledger, so no clip is signed off by both.")
+    signed: dict[str, dict[str, tuple[set[str], bytes]]] = {}
+    left_out: list[str] = []
+    for who in (a, b):
+        signed[who] = {}
+        for _, r in led[led["annotator"] == who].iterrows():
+            f = annotation_path(project / ANNOTATIONS_DIR / who, r["clip_key"])
+            data = f.read_bytes() if f.is_file() else None
+            if data is not None and r[ANNOTATION_SHA256] and \
+                    hashlib.sha256(data).hexdigest() == r[ANNOTATION_SHA256]:
+                signed[who][r["clip_key"]] = (set(r["classes"].split(CLASS_SEPARATOR)), data)
+            else:
+                left_out.append(f"{r['clip_key']} ({who})")
+    if left_out:
+        print(f"warning: {len(left_out)} sign-off(s) are left out, their marks having changed "
+              f"since or recording no annotation_sha256: {_listed(left_out)}.", file=sys.stderr)
+    pairs = {}
+    for k in sorted(set(signed[a]) & set(signed[b])):
+        classes = signed[a][k][0] & signed[b][k][0]
+        if not classes:
+            continue
+        frames = [_parse_marks(signed[w][k][1],
+                               annotation_path(project / ANNOTATIONS_DIR / w, k), cfg)
+                  for w in (a, b)]
+        pairs[k] = (frames[0], frames[1], classes)
+    if not pairs:
+        raise Refused(f"no clip is signed off by both {a} and {b} for a class they share.")
+    try:
+        origins = clip_origins(project)
+        per_clip = _with_origins(score_pairs(pairs, cfg.schema, tol_ms / 1000.0, min_iou),
+                                 origins)
+    except ValueError as exc:
+        raise Refused(str(exc)) from exc
+    kind = ("test-retest (same person, "
+            f"{person_of.get(a, a)})" if same_person else "inter-annotator")
+    print(f"{a} against {b}, {kind}: {len(pairs)} clip(s) signed off by both, each scored on "
+          "the classes both examined. Counts are summed over clips.")
+    src = "command line" if args.tol_ms is not None or args.min_iou is not None else \
+        f"score settings of {cfg.source or 'the packaged defaults'}"
+    print(_settings_line(tol_ms, min_iou, src))
+    _report(per_clip, pairs, cfg, cfg["score"], args, a, b, tol_ms, min_iou)
+    _write_scores(per_clip, out)
+    return EXIT_OK
+
+
+def _gold_settings(args: argparse.Namespace, cfg: Config,
+                   stored: dict) -> tuple[float, float, str]:
+    """The tolerances to score with and where they come from: the gold export's own unless
+    overridden, and an override refused without --force-settings."""
+    if not stored:
+        where = str(cfg.source or "the packaged defaults")
+        print(f"warning: this gold export records no score settings; using {where}.",
+              file=sys.stderr)
+        return (*_tolerances(args, cfg["score"]), where)
+    want = (float(stored["point_tol_ms"]), float(stored["bout_min_iou"]))
+    asked = []
+    if args.tol_ms is not None and args.tol_ms != want[0]:
+        asked.append(f"--tol-ms {args.tol_ms:g} (the export: {want[0]:g})")
+    if args.min_iou is not None and args.min_iou != want[1]:
+        asked.append(f"--min-iou {args.min_iou:g} (the export: {want[1]:g})")
+    if args.config is not None:
+        mine = (float(cfg["score"]["point_tol_ms"]), float(cfg["score"]["bout_min_iou"]))
+        if mine != want and args.tol_ms is None and args.min_iou is None:
+            asked.append(f"{cfg.source} sets point_tol_ms {mine[0]:g}, bout_min_iou {mine[1]:g} "
+                         f"(the export: {want[0]:g}, {want[1]:g})")
+    if not asked:
+        return (*want, "the gold export's")
+    text = "; ".join(asked)
+    if not args.force_settings:
+        raise Refused(f"these score settings differ from the ones the gold export was made "
+                      f"with: {text}. A score under other settings does not compare with scores "
+                      "against this gold. Pass --force-settings to score under them anyway.")
+    tol, iou = _tolerances(args, {"point_tol_ms": want[0], "bout_min_iou": want[1]}
+                           if args.config is None else cfg["score"])
+    print(f"WARNING: scoring under settings other than the gold export's: {text}. These scores "
+          "do not compare with scores made under the export's settings.", file=sys.stderr)
+    return tol, iou, "overriding the gold export's"
+
+
+def _check_pred_on_clip(pred, key: str, row, points: set[str]) -> bool:
+    """Refuse predicted times before 0 s or past the clip's end; False when the clip's length
+    is not recorded, so only the start is checked."""
+    if pred.empty:
+        return True
+    start = pred["start_seconds"].astype(float)
+    stop = pred["stop_seconds"].astype(float)
+    if (start < 0).any():
+        raise Refused(f"the prediction for clip {key} has a mark at {start.min():g} s, before the "
+                      "clip starts.")
+    if not (row["samplerate"] and row["n_samples"]):
+        return False
+    dur = int(row["n_samples"]) / int(row["samplerate"])
+    is_point = pred["name"].astype(str).isin(points)
+    late = (is_point & (start >= dur)) | (~is_point & (stop > dur))
+    if late.any():
+        t = float(stop[late].max())
+        raise Refused(f"the prediction for clip {key} has a mark ending at {t:g} s, past the "
+                      f"clip's end at {dur:g} s ({row['n_samples']} samples at "
+                      f"{row['samplerate']} Hz).")
+    return True
+
+
+def cmd_score(args: argparse.Namespace) -> int:
+    out = _new_out(args.out)
+    cfg = _load(Path(args.config).expanduser().absolute() if args.config else None)
+    gold = Path(args.gold).expanduser()
+    try:
+        g = read_gold_export(gold)
+    except ValueError as exc:
+        raise Refused(str(exc)) from exc
+    man, side = g.manifest, g.sidecar
+    kinds = {c.name: c.kind for c in cfg.schema.classes}
+    theirs = {c["name"]: c["kind"] for c in side.get("classes", [])}
+    if theirs != kinds:
+        raise Refused(f"the gold export was made with the classes {theirs}, but these settings "
+                      f"have {kinds}. Pass the settings the export was made with (--config).")
+    stored = side.get("score") or {}
+    tol_ms, min_iou, where = _gold_settings(args, cfg, stored)
+    sc = {**cfg["score"], **{k: v for k, v in stored.items() if k.startswith("boot_")}}
+    if args.annotator is not None:
+        man = man[man["annotator"] == args.annotator]
+        if man.empty:
+            raise Refused(f"the gold export holds no file by {args.annotator!r}.")
+    twice = man[man["clip_key"].duplicated(keep=False)]
+    if len(twice):
+        raise Refused(f"clip {twice['clip_key'].iloc[0]} is in the gold export for "
+                      f"{sorted(set(twice['annotator']))}. Choose whose marks are the gold with "
+                      "--annotator.")
+    pred = Path(args.pred).expanduser()
+    if not pred.is_dir():
+        raise Refused(f"{pred} is not a folder of predicted marks.")
+    points = {c.name for c in cfg.schema.points}
+    gap_ms = float(cfg["marking"]["duplicate_warn_ms"])
+    pairs, missing, unchecked, close = {}, [], [], []
+    for _, r in man.iterrows():
+        k = r["clip_key"]
+        f = annotation_path(pred, k)
+        if not f.is_file():
+            missing.append(k)
+            continue
+        theirs_frame = _parse_marks(f.read_bytes(), f, cfg)
+        if not _check_pred_on_clip(theirs_frame, k, r, points):
+            unchecked.append(k)
+        for name in points:
+            t = np.sort(theirs_frame.loc[theirs_frame["name"].astype(str) == name,
+                                         "start_seconds"].astype(float).to_numpy()) \
+                if len(theirs_frame) else np.array([])
+            if len(t) > 1 and (np.diff(t) * 1000.0 < gap_ms).any():
+                close.append(f"{k} ({name})")
+        pairs[k] = (_parse_marks(g.data[r["file"]], gold / r["file"], cfg), theirs_frame,
+                    set(r["classes_examined"].split(CLASS_SEPARATOR)))
+    if missing:
+        raise Refused(f"{len(missing)} gold clip(s) have no predicted marks file in {pred} (e.g. "
+                      f"{annotation_path(pred, missing[0]).name}). A clip with no predicted events "
+                      "needs a file with just the header, so a missing file is not read as one.")
+    extra = sorted(f.name[:-len(ANNOTATION_SUFFIX)] for f in pred.glob(f"*{ANNOTATION_SUFFIX}")
+                   if not f.name.startswith(".")
+                   and f.name[:-len(ANNOTATION_SUFFIX)] not in set(g.manifest["clip_key"]))
+    if extra:
+        print(f"warning: {len(extra)} prediction file(s) in {pred} have no gold clip and are not "
+              f"scored: {_listed(extra)}.", file=sys.stderr)
+    if unchecked:
+        print(f"warning: {len(unchecked)} gold clip(s) record no length, so predictions past "
+              f"their end could not be checked: {_listed(unchecked)}.", file=sys.stderr)
+    if close:
+        print(f"warning: {len(close)} prediction file(s) hold point marks closer than "
+              f"{gap_ms:g} ms (marking.duplicate_warn_ms), so one event may be predicted twice; "
+              f"one row per event is expected: {_listed(close)}.", file=sys.stderr)
+    try:
+        per_clip = score_pairs(pairs, cfg.schema, tol_ms / 1000.0, min_iou)
+    except ValueError as exc:
+        raise Refused(str(exc)) from exc
+    o = man.drop_duplicates("clip_key").set_index("clip_key")
+    per_clip = per_clip.assign(recording=per_clip["clip_key"].map(o["recording"]).fillna(""),
+                               group=per_clip["clip_key"].map(o["group"]).fillna(""))
+    print(f"predictions in {pred} against the gold in {gold}: {len(pairs)} clip(s), each scored "
+          "on the classes its gold annotator signed off. Counts are summed over clips.")
+    used = man[man["clip_key"].isin(pairs)]
+    who = []
+    for (a, person), n in used.groupby(["annotator", "person"]).size().items():
+        who.append(f"{a} ({n} clip(s))" if a == person else f"{a}, person {person} ({n} clip(s))")
+    print(f"the gold rests on {', '.join(who)}")
+    print(_settings_line(tol_ms, min_iou, where))
+    _saved_lines(used)
+    _report(per_clip, pairs, cfg, sc, args, "gold", "predicted", tol_ms, min_iou)
+    _write_scores(per_clip, out)
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------------- collect
+
+def cmd_collect(args: argparse.Namespace) -> int:
+    project = _project(args.dir)
+    cfg = _load(config_path(args.config, project))
+    failed = 0
+    for z in args.zips:
+        path = Path(z).expanduser()
+        if not path.is_file():
+            print(f"drosomark collect: error: {path} is not a file.", file=sys.stderr)
+            failed += 1
+            continue
+        try:
+            res = collect_return(path, project, cfg)
+        except (ValueError, OSError) as exc:
+            print(f"drosomark collect: error: {path.name}: {exc}", file=sys.stderr)
+            failed += 1
+            continue
+        print(res.line())
+        if res.changed or res.unverified:
+            print(f"warning: {path.name}: {len(res.changed)} signed-off clip(s) changed since "
+                  f"their sign-off and {len(res.unverified)} record no annotation_sha256; see "
+                  "above.", file=sys.stderr)
+    if failed:
+        print(f"{failed} of {len(args.zips)} return(s) were refused and left out; the rest were "
+              "collected.", file=sys.stderr)
+        return EXIT_REFUSED
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------------- example
+
+EXAMPLES = ("practice", "review_demo", "other_rig")
+# What working in an example writes; a fresh copy leaves it out.
+_WRITTEN_DIRS = frozenset({ANNOTATIONS_DIR, "review", RETURNS_DIR, "__pycache__"})
+_WRITTEN_SUFFIXES = (".log", ".tmp")
+
+
+def examples_dir() -> Path:
+    """The folder of examples shipped inside the drosomark package."""
+    return Path(str(resources.files("drosomark").joinpath("examples")))
+
+
+def cmd_example(args: argparse.Namespace) -> int:
+    src = examples_dir() / args.name
+    if not src.is_dir():
+        raise Refused(f"the {args.name} example is not at {src}: this install of drosomark "
+                      "has no examples. Install it again from a release or the source folder.")
+    dest = Path(args.dest).expanduser()
+    if dest.exists():
+        raise Refused(f"{dest} already exists. Nothing was written; choose a new folder.")
+
+    def skip(folder: str, names: list[str]) -> set[str]:
+        top = Path(folder).resolve() == src.resolve()
+        return {n for n in names
+                if (top and n in _WRITTEN_DIRS) or n == "__pycache__" or n.startswith(".")
+                or n.endswith(_WRITTEN_SUFFIXES) or is_lock_file(n)}
+
+    tmp = dest.with_name(f".{dest.name}.tmp")
+    if tmp.exists():
+        raise Refused(f"{tmp} is left from an earlier copy; delete it, then try again.")
+    try:
+        shutil.copytree(src, tmp, ignore=skip)
+        os.replace(tmp, dest)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    print(f"copied the {args.name} example to {dest}. Next: read {dest / PRACTICE_MARKER}.")
     return EXIT_OK
 
 
@@ -879,9 +1388,67 @@ def _rate_lines(cfg: Config, rate: int) -> list[str]:
     return out
 
 
+def _clip_set(path: str | Path, label: str, flag: str, clips: str | None = None):
+    """One side of check-disjoint: a project folder, or a bare clips.csv with an optional folder
+    of its audio (`clips`)."""
+    from drosomark.protocol.review.disjoint import CLIPS_TABLE, ClipSet, read_clips_table
+
+    p = Path(path).expanduser()
+    notes: list[str] = []
+    if p.is_file():
+        table = read_clips_table(p, notes)
+        files = clip_files(p.parent, Path(clips).expanduser()) if clips else {}
+        return ClipSet(label, files, table, str(p), listed=True), notes
+    if clips:
+        raise Refused(f"{flag}-clips goes with a clips.csv given as {flag}, not a folder.")
+    if not p.is_dir():
+        raise Refused(f"{p} is neither a project folder nor a clips.csv file.")
+    p = p.resolve()
+    return ClipSet(label, clip_files(p), read_clips_table(p, notes), str(p / CLIPS_TABLE)), notes
+
+
+def _by(value: str) -> str:
+    from drosomark.protocol.review.disjoint import check_by
+
+    try:
+        return check_by([value])[0]
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def cmd_check_disjoint(args: argparse.Namespace) -> int:
+    from drosomark.protocol.review.disjoint import check_disjoint
+
+    gold, gnotes = _clip_set(args.gold, "the test set", "--gold")
+    train, tnotes = _clip_set(args.train, "the training set", "--train", args.train_clips)
+    if gold.where == train.where:
+        raise Refused("--gold and --train are the same.")
+    res = check_disjoint(gold, train, args.by or ["recording"], SHOWN)
+    for line in gnotes + tnotes:
+        print(f"note: {line}")
+    for line in res.compared:
+        print(f"compared: {line}")
+    for line in res.not_compared:
+        print(f"not compared: {line}")
+    for line in res.overlaps:
+        print(f"overlap: {line}")
+    if res.overlaps:
+        raise Refused("the test set and the training set are not disjoint.")
+    if res.not_compared:
+        print("drosomark check-disjoint: no overlap in what was compared, but not everything "
+              "asked for could be compared (see above).", file=sys.stderr)
+        return EXIT_USAGE
+    print("disjoint in everything compared.")
+    return EXIT_OK
+
+
 def cmd_check_config(args: argparse.Namespace) -> int:
     path = config_path(args.config, None)
     cfg = _load(path)
+    from drosomark.apps.keys import hotkey_problem
+    problem = hotkey_problem(cfg.schema)
+    if problem is not None:
+        raise Refused(problem)
     try:
         lines = _settings_lines(cfg)
     except ValueError as exc:
@@ -989,7 +1556,7 @@ def build_parser() -> argparse.ArgumentParser:
                        description="Open the marking app in the browser for one annotator.")
     project_args(p, "who is marking; one of assignment.annotators")
     p.add_argument("--port", type=_port, metavar="PORT",
-                   help="local port for the app (default: Streamlit's, 8501)")
+                   help="local port for the app (default: the first free one from 8501)")
     p.add_argument("--host", default=DEFAULT_HOST, metavar="ADDRESS",
                    help=f"address the app listens on (default: {DEFAULT_HOST}, so only this "
                         "computer can open it; 0.0.0.0 opens it to the network)")
@@ -1079,6 +1646,131 @@ def build_parser() -> argparse.ArgumentParser:
                    help="sample rate to check the display settings at, e.g. 10000")
     p.add_argument("--full", action="store_true", help="also print every setting as YAML")
     p.set_defaults(func=cmd_check_config)
+
+    p = sub.add_parser("check-disjoint", parents=[common],
+                       help="check a test set and a training set share no clip",
+                       description="Compare a hand-marked project with a training set and "
+                                   "refuse when they share a clip key, identical audio under "
+                                   "any name, a recording, or a group value. Recordings and "
+                                   "groups come from a clips.csv in each (clip_key, recording, "
+                                   "optional start_sample, n_samples, sha256 and group "
+                                   "columns), which must list every clip. Exit 0: disjoint in "
+                                   "everything; 1: they overlap; 2: something asked for could "
+                                   "not be compared. Writes nothing.")
+    p.add_argument("--gold", required=True, metavar="DIR", help="the hand-marked project")
+    p.add_argument("--train", required=True, metavar="DIR_OR_CSV",
+                   help="the review project, or the clips.csv of a set trained outside "
+                        "drosomark")
+    p.add_argument("--train-clips", metavar="DIR",
+                   help="with a clips.csv as --train: the folder of its audio, so it is hashed")
+    p.add_argument("--by", action="append", metavar="WHAT", type=_by,
+                   help="key: clip keys and audio only; recording (default): also any shared "
+                        "recording; group:<column>: also any shared value of that clips.csv "
+                        "column (give --by more than once for several)")
+    p.set_defaults(func=cmd_check_disjoint)
+
+    p = sub.add_parser("handout", parents=[common], help="copy a project for one annotator",
+                       description="Copy into an empty folder only what one annotator needs: "
+                                   "the clips and their sidecars, the settings, convention, "
+                                   "queue and its record, the project's reader modules, "
+                                   "README.txt and PRACTICE.txt, and their own marks and "
+                                   "sign-off rows. Nothing else is copied. Refuses a review "
+                                   "project. All or nothing.")
+    project_args(p, "who the hand-out is for; one of assignment.annotators")
+    p.add_argument("--out", required=True, metavar="FOLDER",
+                   help="the folder to write; it must not exist or be empty")
+    p.set_defaults(func=cmd_handout)
+
+    p = sub.add_parser("gold-export", parents=[common], help="export the signed-off marks",
+                       description="Copy every signed-off marks file into an empty folder, as "
+                                   "<annotator>/<clip>_annotations.csv holding only the classes "
+                                   "signed off, with manifest.csv (one row per file: "
+                                   "classes_examined, both sha256s, the clip's audio sha256, "
+                                   "rate and length, its recording and group from clips.csv, "
+                                   "and whether the marking app saved it) and "
+                                   "gold_export.json (the settings' sha256, the score "
+                                   "settings, the manifest's sha256). The folder must lie "
+                                   "outside the project. "
+                                   "Refuses the whole export when a signed-off clip changed "
+                                   "since its sign-off or its row records no sha256.")
+    p.add_argument("--dir", required=True, metavar="DIR", help="the project folder")
+    p.add_argument("--out", required=True, metavar="OUT",
+                   help="the folder to write; it must not exist or be empty")
+    p.add_argument("--config", metavar="FILE",
+                   help=f"settings file (default: DIR/{CONFIG_FILE} if it exists, else the "
+                        "packaged defaults)")
+    p.set_defaults(func=cmd_gold_export)
+
+    def score_args(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--tol-ms", type=float, metavar="MS",
+                       help="point marks this close match (default: score.point_tol_ms)")
+        p.add_argument("--min-iou", type=float, metavar="X",
+                       help="bouts with overlap / union this large match (default: "
+                            "score.bout_min_iou)")
+        p.add_argument("--out", metavar="FILE",
+                       help="also write the per-clip counts and scores to this new CSV file")
+        p.add_argument("--boot-by", choices=("recording", "group"),
+                       help="also print a cluster bootstrap interval of each score, resampling "
+                            "whole recordings or groups from clips.csv")
+        p.add_argument("--boot-n", type=_positive_int, metavar="N",
+                       help="bootstrap replicates (default: score.boot_n)")
+
+    p = sub.add_parser("agreement", parents=[common], help="score two annotators' marks",
+                       description="Match two annotators' marks on the clips both signed off, "
+                                   "on the classes both examined, and print the counts and "
+                                   "scores per class. Sign-offs whose marks changed since are "
+                                   "left out, with a warning. Writes nothing unless --out.")
+    p.add_argument("--dir", required=True, metavar="DIR", help="the project folder")
+    p.add_argument("--a", required=True, metavar="ID", help="the reference annotator")
+    p.add_argument("--b", required=True, metavar="ID", help="the other annotator")
+    p.add_argument("--config", metavar="FILE",
+                   help=f"settings file (default: DIR/{CONFIG_FILE} if it exists, else the "
+                        "packaged defaults)")
+    score_args(p)
+    p.set_defaults(func=cmd_agreement)
+
+    p = sub.add_parser("score", parents=[common], help="score predicted marks against gold",
+                       description="Match the marks in a folder of predictions "
+                                   "(<clip>_annotations.csv, one per gold clip) against a "
+                                   "gold-export folder, on the classes each gold clip was "
+                                   "signed off for, under the score settings the export "
+                                   "records, and print the counts and scores per class, the "
+                                   "recordings and groups they rest on, and the offsets of "
+                                   "matched points. Refuses a prediction before 0 s or past "
+                                   "its clip's end.")
+    p.add_argument("--gold", required=True, metavar="FOLDER", help="a gold-export folder")
+    p.add_argument("--pred", required=True, metavar="FOLDER", help="the predicted marks")
+    p.add_argument("--annotator", metavar="ID",
+                   help="whose gold marks to use, when the export holds a clip for several")
+    p.add_argument("--config", metavar="FILE",
+                   help="settings file with the classes the export was made with (default: "
+                        "the packaged defaults)")
+    p.add_argument("--force-settings", action="store_true",
+                   help="score under --tol-ms, --min-iou or --config score settings that differ "
+                        "from the gold export's")
+    score_args(p)
+    p.set_defaults(func=cmd_score)
+
+    p = sub.add_parser("collect", parents=[common], help="take annotators' return zips in",
+                       description="Collect return zips, as `drosomark pack` writes them, into "
+                                   "the project: each annotator's marks when the zip is newer "
+                                   "than the last one taken from them, and their sign-off rows, "
+                                   "the newer of each kept. A refused zip writes nothing and "
+                                   "the others are still collected.")
+    p.add_argument("--dir", required=True, metavar="DIR", help="the project folder")
+    p.add_argument("--config", metavar="FILE",
+                   help=f"settings file (default: DIR/{CONFIG_FILE} if it exists, else the "
+                        "packaged defaults)")
+    p.add_argument("zips", nargs="+", metavar="ZIP", help="return zips to collect")
+    p.set_defaults(func=cmd_collect)
+
+    p = sub.add_parser("example", parents=[common], help="copy an example project",
+                       description="Copy one of the synthetic example projects to a new folder, "
+                                   "without anything written while working in it (annotations/, "
+                                   "review/, returns/, logs).")
+    p.add_argument("name", choices=EXAMPLES, help="which example")
+    p.add_argument("dest", metavar="DEST", help="the folder to create; it must not exist")
+    p.set_defaults(func=cmd_example)
     return ap
 
 

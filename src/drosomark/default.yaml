@@ -8,6 +8,11 @@ classes:
   - {name: pulse, kind: point,    hotkey: P, span_s: 0.03125, colour: "#d55e00"}
   - {name: sine,  kind: interval, hotkey: S, span_s: 0.125,   colour: "#009e73"}
 
+# Python modules imported when a tool starts, each of which registers a clip reader with
+# drosomark.readers.register_reader, e.g. [my_rig_reader]. The settings file's folder is searched
+# first, so a module beside it can be named by its file name without .py.
+readers: []
+
 channels:
   count: null          # null: read from each clip. A number: refuse clips with any other count.
   names: null          # null: "channel 0", "channel 1", ... A list: one name per channel.
@@ -29,6 +34,11 @@ marking:
   view_y_percentile: 99.9      # the view's half-height: this percentile of |x| over the clip
   view_max_raw_samples: 2400   # above this many samples a view draws min/max columns instead
   marks_list_max: 40           # point marks per page of the marks list
+  # The clarity caption gives what Gaussian noise alone reads. A channel whose own noise reads
+  # under this share of that, as a steady line in the band makes it, is named with its own figure.
+  clarity_line_ratio: 0.9
+  clarity_tail_frac: 0.05     # share of a channel's largest |x| / noise kept to read its own figure
+  clarity_min_count: 20       # fewer clip samples than this above the point: the Gaussian figure
   tool_manifest: null          # a sha256sum file of the tool's files; the app refuses to start
                                # when the installed files differ. A relative path is taken from
                                # the folder of the settings file that sets it.
@@ -47,18 +57,28 @@ display:
   point_band_hz: [100.0, 600.0]   # band-pass for the point-marking trace and the survey
   butter_n: 2                     # Butterworth order of that band-pass (run forward and back)
   pad_s: 0.2                      # padding at each clip end while filtering
+  interval_band_passed: true      # band-pass the trace while marking an interval class, on
+                                  # review.envelope.interval_band_hz, so hum does not hide its edges
   axis_ticks_hz: null             # null: multiples of mains_fundamental_hz up to each panel's top
   spectrogram:
     point:    {window_s: 0.0256, overlap_frac: 0.875, fmin_hz: 50.0, fmax_hz: 600.0}   # point classes
     interval: {window_s: 0.08,   overlap_frac: 0.875, fmin_hz: 30.0, fmax_hz: 270.0}   # interval classes
     colour_span_db: 35.0          # dB from the bottom to the top of the colour scale
     floor_below_median_db: 10.0   # the bottom sits this far below the clip's median for that panel
-  max_chart_cells: 8000           # a spectrogram with more cells in view is drawn as an image
-  chart_width_px: 850             # width of the charts
-  view_height_px: 170             # the marking app: height of the view
-  spectrogram_height_px: 75       # the marking app: each spectrogram panel
-  survey_height_px: 220           # the marking app: the whole-clip survey
-  context_strip_height_px: 80     # the marking app: the strip above the view
+    # clip_median: one scale for the whole panel. row_floor: each frequency row is first taken
+    # relative to its own row_floor_percentile, so a bout on a steady line (a mains harmonic)
+    # lifts its row instead of sitting in a band already at the top of the scale. A sound in a
+    # row for more of the clip than that percentile leaves (about 90 % at 10) sets the row's
+    # floor itself, so it reads near black there.
+    colour_reference: clip_median
+    row_floor_percentile: 10.0
+  max_chart_cells: 8000           # a spectrogram view with more cells has its columns
+                                  # max-pooled until it fits: each drawn column is the loudest
+  chart_width_px: null            # null: the charts fill the page's width; a number fixes it in pixels
+  view_height_px: 125             # the height of the view
+  spectrogram_height_px: 55       # each spectrogram panel under the view
+  survey_height_px: 160           # the whole-clip survey
+  context_strip_height_px: 55     # the marking app: the strip above the view
 
 # The written marking rules. Every sign-off records the version line and the file's sha256.
 convention:
@@ -85,9 +105,13 @@ review:
   edge_grab_frac: 0.04             # a click this share of the view's width from an interval edge
                                    # picks the edge up
   click_max_view_s: 0.25           # marks are edited only in views this wide or narrower
+  click_max_samples: 12000         # ... and of at most this many samples, so every click lands
+                                   # on the sample under it
   sweep_max_view_s: 0.5            # views this wide or narrower count as looking over the clip
   snap_point_s: 0.0                # 0: an added point sits at the sample clicked. Above 0: it
-                                   # moves to the tallest point-band envelope peak this close
+                                   # moves to the tallest point-band envelope peak this close.
+                                   # A snapped point is an envelope peak, not the largest
+                                   # excursion a hand mark is placed at
   exclusive_classes: true          # refuse a point inside another class's interval, and intervals
                                    # of two classes that overlap
   prominence_window_s: 0.004       # a proposed point's prominence is its envelope peak this close
@@ -109,9 +133,22 @@ review:
   spectrogram_ceiling_hz: 1000.0   # top of the wide spectrogram panel
   interval_panel_hz: [90.0, 260.0]  # the narrow panel for interval classes, inside that ceiling
   interval_panel_span_db: 30.0     # dB from the bottom to the top of that panel's colour scale
-  crest_context_s: 0.5             # the crest factor is read over this much of the point envelope
-  crest_point_min: 6.0             # a crest above this reads as transients
-  crest_interval_max: 3.0          # a crest below this reads as a sustained tone
+  # The crest factor (max over mean) of the point envelope, a hint at transients. It is read
+  # over the first interval mark in view, or over crest_context_s centred on the view.
+  crest_context_s: 0.5             # the window when no interval mark is in view
+  crest_min_s: 0.15                # an interval mark shorter than this is read over this much,
+                                   # a few pulse intervals
+  crest_edge_trim_s: 0.02          # left out at each end of that mark: a tone's onset and
+                                   # offset ring in the point band like a transient
+  crest_point_min: 3.0             # a crest above this reads as transients
+  crest_interval_max: 2.0          # a crest below this reads as no transients
+  crest_floor_mult: 3.0            # read only where the window's peak is this many times the
+                                   # clip's floor (prominence_floor_percentile)
+  crest_null_quantile: 0.99        # each cut above is raised to what noise alone stays under at
+                                   # this quantile, in a window of the same length
+  crest_null_s: 100.0              # seconds of seeded noise that null is read from
+  dropout_min_s: 0.01              # one value held this long is a dropout: left out of the
+                                   # floors of the crest and the unmarked pointer
   envelope:                        # the band-energy envelopes drawn under the waveform
     point_band_hz: [200.0, 400.0]      # the point-class envelope
     interval_band_hz: [120.0, 190.0]   # the interval-class envelope
@@ -128,16 +165,33 @@ audit:
   min_audited: 90     # the first checkpoint is at least this many checked clips per group
   max_slips: 2        # the last checkpoint allows this many wrong clips; past it, not clean
   n_boot: 5000        # cluster bootstrap resamples
-  seed: 0             # orders the spot-check's first round; later rounds derive theirs from it
+  seed: 0             # keys the spot-check's on-screen short keys; orders the rounds when
+                      # draw_seed is off (later rounds derive theirs from it)
+  draw_seed: true     # each group draws its order seed from OS entropy when its order is fixed,
+                      # stored in review/spot_order.csv; false: use seed, known before any decision
   review_seed: 42     # orders the review pile and the blinded on-screen keys
   group_column: null  # the column audited separately (e.g. genotype); null: one group
   cluster_column: null   # the column resampled as a block in the bootstrap; null: no bootstrap
   bucket_column: null    # a column whose values each get a spot-check stratum; null: none
   blind_columns: []   # columns never shown to the reviewer; the bucket column cannot be one
 
-# Training gates, all off by default. A held clip trains once its stratum is clean.
+# Training gates, all off in the library default; `drosomark init --review` writes a config that
+# turns on hold_rejects and holds every absent:<class> stratum. A held clip trains once its
+# stratum is clean.
 training:
   hold_strata: []           # strata whose clips are held, e.g. [absent:sine]; also accepted, rejected
   hold_rejects: false       # hold rejected clips until the rejected stratum is clean
   hold_reject_buckets: []   # with hold_rejects, hold only rejects with these bucket values; []: all.
                             # Each listed bucket's rejects wait on their own stratum.
+
+# What `drosomark export` writes beside the marks.
+export:
+  keep_columns: null   # candidates.csv columns copied into manifest.csv; null: every column
+
+# How `drosomark agreement` and `drosomark score` match events. Times are compared, channels not.
+score:
+  point_tol_ms: 10.0   # two point marks this close or closer can be one event; each matches once
+  bout_min_iou: 0.5    # two intervals are one bout when overlap / union is at least this
+  boot_n: 2000         # replicates of the cluster bootstrap that --boot-by asks for
+  boot_seed: 0         # seeds that bootstrap, so a rerun gives the same interval
+  boot_conf: 0.95      # the share of replicates inside the printed interval

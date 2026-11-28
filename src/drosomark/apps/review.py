@@ -20,8 +20,8 @@ Two modes:
 - Spot-check: decided clips again, in rounds, each with a fixed seeded random order. A group's
   clips are shown once every clip of it is decided, and each group is judged at fixed
   checkpoints (see `drosomark.protocol.review.audit`). A verdict that finds the clip wrong keeps
-  it out of training until its marks change, or a later round finds it good. Skip and, on a
-  rejected clip, Not song leave the clip training as it was decided.
+  it out of training until its marks change, or a later round finds it good. A skip leaves the
+  clip training as it was decided.
 
 The screen shows each clip by a short seeded key, never its name, and never a column listed in
 `audit.blind_columns`.
@@ -46,11 +46,13 @@ import yaml
 import drosomark
 from drosomark.apps import _ui
 from drosomark.apps._ui import ClipRef, flash, set_state, state
+from drosomark.apps.keys import ALT_NOTE, REVIEW_KEYS, hotkey_problem, letters
 from drosomark.apps.mark import (
     DASHES,
-    STREAMLIT_KEYS,
     TOOLBAR_ROW_MAX,
     channel_names,
+    clarity_in_view,
+    clarity_text,
     neighbour_mark,
     resolve_path,
     when,
@@ -71,10 +73,11 @@ from drosomark.display import (
     ReviewSettings,
     SpectrogramSettings,
     band_envelope,
-    clarity,
+    constant_runs,
     context_bounds,
     coverage,
-    crest_factor,
+    crest_reading,
+    crest_window,
     frequency_edges,
     prominence,
     resolve_display,
@@ -84,7 +87,6 @@ from drosomark.display import (
     trace_frame,
     window_bounds,
 )
-from drosomark.display.view import click_columns
 from drosomark.protocol import marks as mk
 from drosomark.protocol.convention import NO_CONVENTION, ConventionError, stamp_from_config
 from drosomark.protocol.names import check_annotator_id
@@ -93,17 +95,17 @@ from drosomark.protocol.provenance import (
     ToolMismatch,
     check_pinned_tool,
     combined_sha256,
-    file_sha256,
     format_line,
+    resolved_config_sha256,
     session_fields,
     tool_hashes,
 )
 from drosomark.protocol.review import editing as ed
 from drosomark.protocol.review.audit import (
     Stratum,
-    missed_seconds,
     open_group_lines,
     report_lines,
+    wrong_clip_seconds,
 )
 from drosomark.protocol.review.candidates import (
     CANDIDATES_FILE,
@@ -140,7 +142,7 @@ from drosomark.protocol.review.vocabulary import (
     verdict_vocabulary,
     verdicts_for,
 )
-from drosomark.readers import load_clip, registered_extensions
+from drosomark.readers import import_readers, load_clip, registered_extensions
 from drosomark.schema import LabelClass, LabelSchema
 
 SCRIPT = Path(__file__).resolve()
@@ -150,31 +152,16 @@ MODE_LABELS = {PILE: "Review pile", SPOT: "Spot-check"}
 MOVE = ":move"          # the view mode that only moves the view; no class name holds a colon
 URL_MOVE = "move"
 
-# Every key the app binds besides the class hotkeys. Buttons take their shortcut from here and
-# the help panel lists this table, so the two cannot disagree.
-KEYS: dict[str, tuple[str, str]] = {
-    "step_back": ("Left", "step one view back"),
-    "step_fwd": ("Right", "step one view forward"),
-    "wider": ("Up", "wider view"),
-    "narrower": ("Down", "narrower view"),
-    "prev_mark": ("J", "go to the previous mark"),
-    "next_mark": ("K", "go to the next mark"),
-    "mode_move": ("N", "Move view: a click moves the view and changes nothing"),
-    "undo_edit": ("U", "undo the last edit on this clip"),
-    "cancel": ("X", "cancel a started interval or a picked-up edge"),
-    "accept": ("1", "Accept: save the marks on screen"),
-    "reject": ("2", "Reject: the clip holds no song and trains as a negative example"),
-    "uncertain": ("3", "Uncertain: leave the clip out of training"),
-    "undo": ("Z", "undo your last decision, on any clip (in the spot-check, your last "
-                  "verdict)"),
-    "prev_clip": ("PageUp", "previous clip"),
-    "next_clip": ("PageDown", "next clip"),
-    "next_open": ("End", "next clip not yet decided (in the spot-check, not yet checked)"),
-    "reveal": ("Enter", "show the marks after the first look"),
-}
+KEYS = REVIEW_KEYS
 # Verdict buttons take these keys in order; any beyond them have no key.
 VERDICT_KEYS = "1234567890"
+EDITS_NOTE = ("Edits stay in this tab until you decide: nothing is saved before Accept, and "
+              "closing the tab or reloading loses them.")
+KEYS_PAUSE = ("Keys pause while you type in a box. Click an empty part of the page (not the view) "
+              "to use them again; a tick or a choice gives them back by itself.")
 PENDING_DASH = [3, 3]
+ASK_COLOUR = "#e69f00"    # the status line's edge while a press waits for a second one
+ENVELOPE_HEIGHT_PX = 70   # the envelope and pointer panels under the view
 ADDED_GLYPH, DROPPED_GLYPH = "+", "×"
 
 
@@ -263,17 +250,14 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 def app_letters() -> dict[str, str]:
     """The single letters the app binds, and what each does."""
-    return {k: what for k, what in KEYS.values() if len(k) == 1 and k.isalpha()} | STREAMLIT_KEYS
+    return letters(KEYS)
 
 
 def check_hotkeys(schema: LabelSchema) -> None:
-    """Refuse a class hotkey that the app or Streamlit already uses."""
-    taken = app_letters()
-    for c in schema.classes:
-        k = c.hotkey.upper()
-        if k in taken:
-            raise LaunchRefused(f"class {c.name!r} uses hotkey {k}, which the review app keeps "
-                                f"for {taken[k]}. Choose another letter under `classes`.")
+    """Refuse a class hotkey that this app or Streamlit already uses."""
+    problem = hotkey_problem(schema, ("review",))
+    if problem is not None:
+        raise LaunchRefused(problem)
 
 
 def launch(argv: list[str] | None) -> Setup:
@@ -291,21 +275,25 @@ def launch(argv: list[str] | None) -> Setup:
         raise LaunchRefused(f"the settings in {where} cannot be used: {exc}") from None
     check_hotkeys(cfg.schema)
     try:
+        import_readers(cfg["readers"], None if cfg.source is None else cfg.source.parent)
+    except ValueError as exc:
+        raise LaunchRefused(str(exc)) from None
+    try:
         verdict_vocabulary(cfg.schema)
     except ValueError as exc:
         raise LaunchRefused(str(exc)) from None
     try:
         clips = clip_files(root)
     except Refused as exc:
-        raise LaunchRefused(f"{scrub_clip_names(str(exc), root)} Run `drosomark audit-report "
-                            "--dir` on this folder to see the file named.") from None
+        raise LaunchRefused(f"{_ui.sentence(scrub_clip_names(str(exc), root))} Run `drosomark "
+                            "audit-report --dir` on this folder to see the file named.") from None
     if not clips:
         raise LaunchRefused(f"{root / CLIPS_DIR} holds no clip file. Clips are files ending in "
                             f"{', '.join(registered_extensions())}.")
     try:
         reviewer = check_annotator_id(args.reviewer)
     except ValueError as exc:
-        raise LaunchRefused(f"{exc} Check --reviewer.") from None
+        raise LaunchRefused(f"{_ui.sentence(exc)} Check --reviewer.") from None
     roster = cfg["assignment"]["annotators"]
     if not roster:
         raise LaunchRefused("the settings list no reviewers. List the ids allowed to review "
@@ -359,7 +347,7 @@ def _quoted(text: str) -> str:
 def _log_session(setup: Setup) -> None:
     """Write a session line to the tool log whenever the code, settings or convention differ
     from the last line this session wrote. A convention that cannot be used is named, with why."""
-    cfg_sha = file_sha256(setup.cfg.source) if setup.cfg.source is not None else None
+    cfg_sha = resolved_config_sha256(setup.cfg.raw)
     tool_sha = combined_sha256(tool_hashes())
     key = (tool_sha, setup.stamp_sha, cfg_sha, setup.reviewer, setup.convention_problem)
     if st.session_state.get("_logged") == key:
@@ -564,6 +552,11 @@ def _gap(setup: Setup) -> float:
     return float(setup.cfg["review"]["min_decision_gap_s"])
 
 
+def _dup_window(setup: Setup, fs: int) -> int:
+    """`marking.duplicate_warn_ms` in samples: a point moved less than this is the same mark."""
+    return round(float(setup.cfg["marking"]["duplicate_warn_ms"]) / 1000 * fs)
+
+
 def _tol(setup: Setup, fs: int) -> int:
     return max(1, round(float(setup.cfg["review"]["click_tolerance_s"]) * fs))
 
@@ -582,7 +575,14 @@ def _edit_span(setup: Setup) -> float:
     """The widest view width in which marks can be edited: the widest `marking.spans_s` within
     `review.click_max_view_s`, which the settings check guarantees exists."""
     cap = float(setup.cfg["review"]["click_max_view_s"])
-    return max(s for s in _spans(setup) if s <= cap)
+    narrow = [s for s in _spans(setup) if s <= cap]
+    fs = st.session_state.get("_fs")
+    fits = [s for s in narrow if fs is None or round(s * fs) <= _max_click_samples(setup)]
+    return max(fits) if fits else min(narrow)
+
+
+def _max_click_samples(setup: Setup) -> int:
+    return int(setup.cfg["review"]["click_max_samples"])
 
 
 def key_rows(setup: Setup) -> list[tuple[str, str]]:
@@ -594,8 +594,10 @@ def key_rows(setup: Setup) -> list[tuple[str, str]]:
                      f"proposed ones back when none is left (in the spot-check's first look: "
                      f"you heard {c.name})"))
     rows += [(k, what) for name, (k, what) in KEYS.items() if name != "mode_move"]
-    rows.append((f"{VERDICT_KEYS[0]}-{VERDICT_KEYS[-1]}",
-                 "in the spot-check, the verdicts in the order shown"))
+    vocab = verdict_vocabulary(setup.schema)
+    for v, k in verdict_keys(setup.schema).items():
+        rows.append((k, f"in the spot-check: {vocab[v]} ({verdict_help(v, setup.schema)}); any "
+                        "but Good asks for a second press"))
     return rows
 
 
@@ -683,6 +685,7 @@ def _on_clip_change(setup: Setup, clip_key: str) -> None:
         st.session_state["span"] = _spans(setup)[0]
     for e in state("editors", {}).values():
         e["pending"] = None
+    state("ask_verdict", {}).clear()
     st.session_state["clip_key"] = clip_key
     _fresh()
 
@@ -829,7 +832,8 @@ def _decide(setup: Setup, c: Clip, kind: str, drawn: str, seen_id: str, swept: f
         if _accept_refused(setup, c, editor):
             return
         decision = decision_from(ACCEPT, work.marked_classes(),
-                                 ed.hand_classes(work, props, _tol(setup, c.fs)), schema)
+                                 ed.hand_classes(work, props, _tol(setup, c.fs)), schema,
+                                 unexamined=unexamined_of(setup, c.key, work))
         marks = work
     else:
         decision, marks = Decision(kind), None
@@ -837,7 +841,8 @@ def _decide(setup: Setup, c: Clip, kind: str, drawn: str, seen_id: str, swept: f
               "swept": f"{swept:.3f}"}
     try:
         record_decision(setup.paths, schema, c.key, decision, marks, seen_id=seen_id,
-                        stamps=editor["stamps"], fields=fields)
+                        stamps=editor["stamps"], fields=fields, proposals=props,
+                        tol=_tol(setup, c.fs), point_window=_dup_window(setup, c.fs))
     except DecisionConflict as exc:
         _drop_editor(c.key)
         flash("warning", str(exc))
@@ -888,14 +893,27 @@ def _request_reject(setup: Setup, c: Clip, drawn: str, seen_id: str, swept: floa
         _decide(setup, c, REJECT, drawn, seen_id, swept)
     else:
         state("ask_reject", {})[c.key] = True
+        st.session_state["_toast"] = ask_text(setup, REJECT, swept, [])
         # A held or repeated key must not reach "Reject anyway" with no pause.
         st.session_state["_last_decided_at"] = datetime.now(UTC)
 
 
-def absent_if_accepted(setup: Setup, work: mk.Marks) -> list[str]:
-    """The classes an accept of these marks would record as checked and absent."""
+def unexamined_of(setup: Setup, clip_key: str, work: mk.Marks) -> list[str]:
+    """The classes ticked 'not checked' for this clip that carry no marks, in schema order."""
     present = work.marked_classes()
-    return [k for k in setup.schema.names if k not in present] if present else []
+    sk = setup.key(clip_key)
+    return [k for k in setup.schema.names if k not in present
+            and st.session_state.get(f"unexamined_{sk}_{k}")]
+
+
+def absent_if_accepted(setup: Setup, work: mk.Marks, clip_key: str | None = None) -> list[str]:
+    """The classes an accept of these marks would record as checked and absent: those with no
+    marks, less those ticked 'not checked' for `clip_key`."""
+    present = work.marked_classes()
+    if not present:
+        return []
+    skip = set(unexamined_of(setup, clip_key, work)) if clip_key is not None else set()
+    return [k for k in setup.schema.names if k not in present and k not in skip]
 
 
 def _request_accept(setup: Setup, c: Clip, drawn: str, seen_id: str, swept: float) -> None:
@@ -905,7 +923,7 @@ def _request_accept(setup: Setup, c: Clip, drawn: str, seen_id: str, swept: floa
     editor = state("editors", {}).get(c.key)
     if editor is None:
         return
-    if swept >= 1.0 or not absent_if_accepted(setup, editor["work"]):
+    if swept >= 1.0 or not absent_if_accepted(setup, editor["work"], c.key):
         _decide(setup, c, ACCEPT, drawn, seen_id, swept)
         return
     if _too_soon("_last_decided_at", _gap(setup)):
@@ -917,6 +935,8 @@ def _request_accept(setup: Setup, c: Clip, drawn: str, seen_id: str, swept: floa
     if _accept_refused(setup, c, editor):
         return
     state("ask_accept", {})[c.key] = True
+    st.session_state["_toast"] = ask_text(setup, ACCEPT, swept,
+                                          absent_if_accepted(setup, editor["work"], c.key))
     # A held or repeated key must not reach "Accept anyway" with no pause.
     st.session_state["_last_decided_at"] = datetime.now(UTC)
 
@@ -1020,6 +1040,15 @@ def _envelopes(ref: ClipRef, channel: int, r: ReviewSettings) -> tuple:
     key = (r.fs, r.envelope_point_band_hz, r.envelope_interval_band_hz, r.envelope_butter_n,
            r.envelope_smooth_len)
     return _envelopes_cached(ref, channel, key, r)
+
+
+@st.cache_resource(max_entries=16, show_spinner=False)
+def _live(ref: ClipRef, channel: int, min_len: int) -> np.ndarray:
+    """Samples of one channel outside its dropouts: runs of one value `min_len` or longer."""
+    x, _ = _ui.clip_data(ref)
+    out = ~constant_runs(x[:, channel], int(min_len))
+    out.setflags(write=False)
+    return out
 
 
 @st.cache_data(max_entries=4096, show_spinner=False)
@@ -1151,9 +1180,11 @@ def _layers(schema: LabelSchema, work: mk.Marks, props: mk.Marks, lo: int, hi: i
     if pending is not None and "start" in pending and in_view(pending["start"]):
         colour = schema.get(st.session_state.get("mode", MOVE)).colour \
             if st.session_state.get("mode", MOVE) != MOVE else _ui.VIEW_COLOUR
-        out.append(alt.Chart(pd.DataFrame({"t": [pending["start"] / fs]})).mark_rule(
-            color="white" if on_spectrogram else colour, strokeWidth=2,
-            strokeDash=PENDING_DASH).encode(x="t:Q"))
+        start = alt.Chart(pd.DataFrame({"t": [pending["start"] / fs]}))
+        if on_spectrogram:
+            out.append(start.mark_rule(color="black", strokeWidth=4).encode(x="t:Q"))
+        out.append(start.mark_rule(color="white" if on_spectrogram else colour, strokeWidth=2,
+                                   strokeDash=PENDING_DASH).encode(x="t:Q"))
     return out
 
 
@@ -1167,20 +1198,10 @@ def legend(schema: LabelSchema) -> str:
             "started interval.")
 
 
-def _click_layer(name: str, lo: int, hi: int, fs: int, xs: alt.Scale, yr: tuple[float, float],
-                 max_cols: int) -> alt.Chart:
-    """Transparent columns over a panel, each holding one sample index: one per sample up to
-    `max_cols`, and beyond that evenly spaced columns, each holding its centre sample."""
-    if hi - lo <= max_cols:
-        cols = click_columns(lo, hi, fs)
-    else:
-        edges = np.linspace(lo, hi, max_cols + 1)
-        n = np.round((edges[:-1] + edges[1:]) / 2 - 0.5).astype(int)
-        cols = pd.DataFrame({"n": n, "t": (edges[:-1] - 0.5) / fs, "t2": (edges[1:] - 0.5) / fs})
-    pick = alt.selection_point(name=name, fields=["n"], on="click", clear=False, toggle="true")
-    return alt.Chart(cols).mark_rect(opacity=0.001, cursor="crosshair", tooltip=False).encode(
-        x=alt.X("t:Q", scale=xs), x2="t2:Q", y=alt.datum(yr[0]), y2=alt.datum(yr[1])) \
-        .add_params(pick)
+def _click_layer(name: str, lo: int, hi: int, fs: int, xs: alt.Scale,
+                 yr: tuple[float, float]) -> alt.Chart:
+    """`_ui.click_layer`: one click column per sample of the view."""
+    return _ui.click_layer(name, lo, hi, fs, xs, yr)
 
 
 def _on_goto(chart_key: str, clip_key: str) -> None:
@@ -1209,7 +1230,6 @@ def _view(setup: Setup, c: Clip, editor: dict, lo: int, hi: int, channel: int, m
           editable: bool, show_marks: bool, chart_tag: str) -> None:
     """The waveform of the chosen channel with the marks, and the spectrogram panels under it."""
     cfg_d = setup.cfg["display"]
-    width = int(cfg_d["chart_width_px"])
     filtered = c.d.point_band_hz is not None and bool(st.session_state.get("band_passed", True))
     shown = _ui.trace(c.ref, c.d, filtered)
     sel, raw = trace_frame(shown[:, channel:channel + 1], c.fs, lo, hi, c.d.view_max_raw)
@@ -1217,7 +1237,8 @@ def _view(setup: Setup, c: Clip, editor: dict, lo: int, hi: int, channel: int, m
     if st.session_state.get("show_others", True) and c.n_ch > 1:
         rest = [k for k in range(c.n_ch) if k != channel]
         others, others_raw = trace_frame(shown[lo:hi][:, rest], c.fs, 0, hi - lo,
-                                         min(c.d.view_max_raw, 2 * width))
+                                         min(c.d.view_max_raw,
+                                             2 * _ui.columns_budget(setup.cfg, c.d)))
         others["t"] += lo / c.fs
         others["ch"] = np.asarray(rest)[others["ch"].to_numpy()]
     y_ref = float(_ui.y_ref(c.ref, c.d, filtered)[channel])
@@ -1225,7 +1246,8 @@ def _view(setup: Setup, c: Clip, editor: dict, lo: int, hi: int, channel: int, m
     ymax = max(y_ref, float(np.abs(drawn[["lo", "hi"]].to_numpy()).max())) * 1.1 or 1.0
     xs = alt.Scale(domain=[(lo - 0.5) / c.fs, (hi - 0.5) / c.fs], nice=False)
     ys = alt.Scale(domain=[-ymax, ymax])
-    wave = []
+    settle = math.ceil(c.d.settling_s * c.fs) if filtered and c.d.settling_s else 0
+    wave = _ui.edge_layers(lo, hi, c.n, settle, xs, (-ymax, ymax))
     if others is not None:
         o = alt.Chart(others)
         wave.append(o.mark_line(color=_ui.GREY, opacity=0.35, strokeWidth=1, clip=True).encode(
@@ -1233,7 +1255,7 @@ def _view(setup: Setup, c: Clip, editor: dict, lo: int, hi: int, channel: int, m
             else o.mark_rule(color=_ui.GREY, opacity=0.35, clip=True).encode(
                 x=alt.X("t:Q", scale=xs), y=alt.Y("lo:Q", scale=ys), y2="hi:Q", detail="ch:N"))
     enc = {"x": alt.X("t:Q", scale=xs, title="seconds"),
-           "y": alt.Y("lo:Q", scale=ys, title=c.names[channel])}
+           "y": alt.Y("lo:Q", scale=ys, axis=_ui.y_axis(c.names[channel]))}
     wave.append(alt.Chart(sel).mark_line(color=_ui.TRACE_COLOUR, strokeWidth=1).encode(**enc)
                 if raw else
                 alt.Chart(sel).mark_rule(color=_ui.TRACE_COLOUR).encode(**enc, y2="hi:Q"))
@@ -1241,64 +1263,81 @@ def _view(setup: Setup, c: Clip, editor: dict, lo: int, hi: int, channel: int, m
         wave += _layers(setup.schema, editor["work"], editor["props"], lo, hi, c.fs,
                         editor["pending"], ymax * 0.98)
     clicking = editable and mode != MOVE
-    max_cols = c.d.view_max_raw
-    wave.append(_click_layer("pick_w", lo, hi, c.fs, xs, (-ymax, ymax), max_cols) if clicking
+    wave.append(_click_layer("pick_w", lo, hi, c.fs, xs, (-ymax, ymax)) if clicking
                 else _ui.nav_layer(lo, hi, c.fs, xs, (-ymax, ymax), c.d.survey_columns))
-    panels = [alt.layer(*wave).properties(width=width, height=int(cfg_d["view_height_px"]))]
-    images = []
+    panels = [("wave", alt.layer(*wave).properties(
+        **_ui.sized(setup.cfg, cfg_d["view_height_px"])))]
     height = int(cfg_d["spectrogram_height_px"])
     interval_mode = clicking and setup.schema.get(mode).kind == "interval"
-    for i, (panel, span_db, title) in enumerate(review_panels(c, setup.schema,
-                                                             setup.cfg["mains_fundamental_hz"])):
+    shown_panels = review_panels(c, setup.schema, setup.cfg["mains_fundamental_hz"])
+    for i, (panel, span_db, title) in enumerate(shown_panels):
         t, f, db, limits = _ui.spectrogram(c.ref, channel, panel, c.d, span_db)
-        lo_s, hi_s, hop = (lo - 0.5) / c.fs, (hi - 0.5) / c.fs, panel.hop_s
-        n_cells = int(((t + hop / 2 > lo_s) & (t - hop / 2 < hi_s)).sum()) * len(f)
-        if n_cells > int(cfg_d["max_chart_cells"]):
-            images.append((panel, span_db, title))
-            continue
-        cells = spectrogram_cells(t, f, db, panel, lo_s, hi_s, limits)
-        layers = [_ui.spectrogram_layer(cells, panel, f, xs, span_db, title, width, height)]
+        lo_s, hi_s = (lo - 0.5) / c.fs, (hi - 0.5) / c.fs
+        cells = spectrogram_cells(t, f, db, panel, lo_s, hi_s, limits,
+                                  int(cfg_d["max_chart_cells"]))
+        layers = [_ui.spectrogram_layer(cells, panel, f, xs, span_db, title,
+                                        _ui.chart_width(setup.cfg), height)]
         if show_marks:
             layers += _layers(setup.schema, editor["work"], editor["props"], lo, hi, c.fs,
                               editor["pending"], 0.0, on_spectrogram=True)
         fr = frequency_edges(f, panel)
         if interval_mode and i == 0:
-            layers.append(_click_layer("pick_s", lo, hi, c.fs, xs, fr, max_cols))
-        panels.append(alt.layer(*layers).properties(width=width, height=height))
-    chart = alt.vconcat(*panels).resolve_scale(x="shared")
+            layers.append(_click_layer("pick_s", lo, hi, c.fs, xs, fr))
+        panels.append((f"s{i}", alt.layer(*layers).properties(**_ui.sized(setup.cfg, height))))
     epoch = st.session_state.get("epoch", 0)
-    if clicking:
-        key = f"edit_{chart_tag}_{_mode_key(setup.schema, mode)}_{epoch}"
-        _ui.draw_chart(chart, key=key,
-                       on_select=lambda: _on_edit_click(key, setup, c, mode, channel))
-    else:
-        key = f"nav_{chart_tag}_{epoch}"
-        _ui.draw_chart(chart, key=key,
-                       on_select=lambda: _on_goto(key, c.key))
-    for panel, span_db, title in images:
-        png = _ui.spectrogram_png(c.ref, channel, panel, c.d, lo / c.fs, hi / c.fs, width,
-                                  height, title, span_db)
-        if png is not None:
-            st.image(png, width=width)
-    if show_marks:
-        st.caption(legend(setup.schema))
+    # One chart per panel, each as wide as the page: a stacked chart would be wider than it by
+    # its axis labels. Every y-axis takes the same width, so the panels line up.
+    with st.container(gap=None):
+        for tag, chart in panels:
+            kw = {"width": _ui.draw_width(setup.cfg),
+                  "alt": (f"The view: {c.names[channel]}, {_t(lo, c.fs)} to {_t(hi, c.fs)} s"
+                          if tag == "wave" else "A spectrogram panel of the view")}
+            if clicking and (tag == "wave" or (tag == "s0" and interval_mode)):
+                key = f"edit_{chart_tag}_{_mode_key(setup.schema, mode)}_{epoch}" \
+                    + ("" if tag == "wave" else f"_{tag}")
+                _ui.draw_chart(chart, key=key, on_select=lambda k=key: _on_edit_click(
+                    k, setup, c, mode, channel), **kw)
+            elif tag == "wave":
+                key = f"nav_{chart_tag}_{epoch}"
+                _ui.draw_chart(chart, key=key, on_select=lambda k=key: _on_goto(k, c.key), **kw)
+            else:
+                _ui.draw_chart(chart, key=f"spec_{tag}_{chart_tag}", **kw)
+    drawn = [p for p, _, _ in shown_panels]
+    note = " ".join(x for x in (_ui.edge_note(lo, hi, c.n, c.fs, settle, drawn),
+                                _ui.pool_note(lo, hi, drawn, int(cfg_d["max_chart_cells"])))
+                    if x)
+    text = (legend(setup.schema) + " " if show_marks else "") + note
     if filtered:
         a, b = c.d.point_band_hz
-        st.caption(f"The waveform is band-passed {a:g}-{b:g} Hz (zero phase); untick it under "
-                   "'View settings' for the raw trace.")
+        text += (f" The waveform is band-passed {a:g}-{b:g} Hz (zero phase); untick it under "
+                 "'View settings' for the raw trace.")
+    if text.strip():
+        st.caption(text.strip())
+
+
+def crest_span(schema: LabelSchema, work: mk.Marks, lo: int, hi: int,
+               fs: int) -> tuple[float, float] | None:
+    """(start s, stop s) of the earliest interval mark that reaches into the view [lo, hi), or
+    None."""
+    spans = sorted((a, b) for k in schema.intervals for a, b, _ in work.intervals[k.name]
+                   if b >= lo and a < hi)
+    return (spans[0][0] / fs, spans[0][1] / fs) if spans else None
 
 
 def _envelope_panel(setup: Setup, c: Clip, editor: dict, lo: int, hi: int, channel: int,
                     show_marks: bool = True) -> None:
-    """The two band-energy envelopes over the view, and the crest factor read over a fixed
-    window: transients spike and fall back, a sustained tone lifts and stays up. The window sits
-    on the first interval mark, or on the view when there is none or the marks are hidden."""
+    """The two band-energy envelopes over the view, and the crest factor of the point band:
+    transients spike and fall back, a sustained tone lifts and stays up. The crest is read over
+    the first interval mark in view, or around the view when none is in view or the marks are
+    hidden (`crest_window`), and only where the point band stands clear of noise
+    (`crest_reading`). The ends of the clip are shaded for the slower band's settling time."""
     pe, ie = _envelopes(c.ref, channel, c.r)
     if pe is None and ie is None:
         return
-    width = int(setup.cfg["display"]["chart_width_px"])
-    m = max(1, (hi - lo) // (2 * width))
-    t = (np.arange(lo, hi, m) / c.fs)
+    m = max(1, (hi - lo) // (2 * _ui.columns_budget(setup.cfg, c.d)))
+    starts = np.arange(lo, hi, m)
+    # Each bucket of m samples, the last perhaps shorter, is drawn at its centre.
+    t = (starts + (np.minimum(starts + m, hi) - 1 - starts) / 2) / c.fs
 
     def thin(env):
         seg = env[lo:hi]
@@ -1315,28 +1354,41 @@ def _envelope_panel(setup: Setup, c: Clip, editor: dict, lo: int, hi: int, chann
     colours = {"point band": points[0].colour if points else _ui.GREY,
                "interval band": intervals[0].colour if intervals else _ui.GREY}
     xs = alt.Scale(domain=[(lo - 0.5) / c.fs, (hi - 0.5) / c.fs], nice=False)
+    ymax = float(frame["e"].max()) if len(frame) else 1.0
     layers = [alt.Chart(frame).mark_line(strokeWidth=1.2).encode(
         x=alt.X("t:Q", scale=xs, title=None), y=alt.Y("e:Q", title="band energy"),
         color=alt.Color("band:N", scale=alt.Scale(domain=list(colours),
                                                   range=list(colours.values())), legend=None),
         strokeDash=alt.StrokeDash("band:N", scale=alt.Scale(
             domain=list(colours), range=[[1, 0], [6, 3]]), legend=None))]
+    settle = c.r.envelope_settling_len
+    layers += _ui.edge_layers(lo, hi, c.n, settle, xs, (0.0, ymax if ymax > 0 else 1.0))
     text = ""
     if pe is not None:
-        work = editor["work"]
-        spans = [(a, b) for k in intervals for a, b, _ in work.intervals[k.name]] \
-            if show_marks else []
-        anchor = (spans[0][0] + spans[0][1]) / 2 / c.fs if spans else (lo + hi) / 2 / c.fs
-        crest, a, b = crest_factor(pe, c.fs, anchor, c.r.crest_context_s)
+        span = crest_span(setup.schema, editor["work"], lo, hi, c.fs) if show_marks else None
+        a, b = crest_window(c.n, c.fs, (lo / c.fs, hi / c.fs), c.r.crest_context_s, span,
+                            c.r.crest_min_s, c.r.crest_edge_trim_s)
+        live = _live(c.ref, channel, c.r.dropout_min_len)
+        res = crest_reading(pe, c.fs, a, b, c.r, live)
         layers.append(alt.Chart(pd.DataFrame({"a": [a], "b": [b]})).mark_rect(
             opacity=0.12, color=_ui.VIEW_COLOUR).encode(x="a:Q", x2="b:Q"))
-        reading = ("transients" if crest > c.r.crest_point_min else
-                   "a sustained tone" if crest < c.r.crest_interval_max else "unclear")
-        text = (f"Crest factor of the point band {crest:.1f} over the shaded "
-                f"{c.r.crest_context_s:g} s ({a:.2f}-{b:.2f} s): reads as {reading}. A hint, not "
-                "a verdict: the waveform and your ear decide. ")
-    _ui.draw_chart(alt.layer(*layers).properties(width=width, height=70),
-                   key=f"envelope_{c.sk}")
+        where = (f"the shaded {b - a:.2f} s ({a:.2f}-{b:.2f} s"
+                 + (", the first interval mark in view)" if span else ", around the view)"))
+        if res.label == "not read":
+            text = (f"Crest factor: not read over {where}: the point band peaks at "
+                    f"{res.peak_over_floor:.1f} times its floor, under {res.gate_cut:.1f}, "
+                    "which noise alone reaches there. ")
+        else:
+            text = (f"Crest factor of the point band {res.crest:.1f} over {where}: reads as "
+                    f"{res.label} (over {res.crest_cut:.1f} reads as transients, under "
+                    f"{c.r.crest_interval_max:g} as none). A hint, not a verdict: the waveform "
+                    "and your ear decide. ")
+    if settle and (lo < settle or hi > c.n - settle):
+        text += (f"Shaded grey: the first and last {1000 * settle / c.fs:.0f} ms, where the "
+                 "envelopes hold the filters' start-up. ")
+    _ui.draw_chart(alt.layer(*layers).properties(**_ui.sized(setup.cfg, ENVELOPE_HEIGHT_PX)),
+                   key=f"envelope_{c.sk}", width=_ui.draw_width(setup.cfg),
+                   alt="Band-energy envelopes of the view")
     bands = []
     if c.r.envelope_point_band_hz:
         a_, b_ = c.r.envelope_point_band_hz
@@ -1371,7 +1423,7 @@ def _pointer_panel(setup: Setup, c: Clip, editor: dict, channel: int) -> None:
     if stretches:
         layers.append(alt.Chart(pd.DataFrame(stretches, columns=["a", "b"])).mark_rect(
             opacity=0.25, color="#cc79a7").encode(x="a:Q", x2="b:Q"))
-    _ui.draw_chart(alt.layer(*layers).properties(height=70), key=f"pointer_{c.sk}",
+    _ui.draw_chart(alt.layer(*layers).properties(height=ENVELOPE_HEIGHT_PX), key=f"pointer_{c.sk}",
                    width="stretch")
     if stretches:
         st.warning("Interval-band energy with no mark at "
@@ -1451,30 +1503,33 @@ def _survey(setup: Setup, c: Clip, editor: dict, lo: int, hi: int, channel: int,
 def _audio(c: Clip, lo: int, hi: int, channel: int) -> None:
     a0, a1 = context_bounds(lo, hi, c.n, c.d.audio_context_len)
     au = st.columns(2)
-    au[0].caption(f"Listen: around this view ({(a1 - a0) / c.fs:.2f} s), {c.names[channel]}")
-    au[0].audio(_ui.audio(c.ref, c.d, channel, a0, a1), format="audio/wav")
+    around = f"around this view ({(a1 - a0) / c.fs:.2f} s), {c.names[channel]}"
+    au[0].caption(f"Listen: {around}")
+    with au[0]:
+        _ui.audio_player(_ui.audio(c.ref, c.d, channel, a0, a1), f"Audio {around}")
     au[1].caption(f"Listen: the whole clip, {c.names[channel]}")
-    au[1].audio(_ui.audio(c.ref, c.d, channel, 0, c.n), format="audio/wav")
+    with au[1]:
+        _ui.audio_player(_ui.audio(c.ref, c.d, channel, 0, c.n),
+                         f"Audio of the whole clip, {c.names[channel]}")
 
 
-def _channel_picker(c: Clip, lo: int, hi: int, default: int) -> int:
+def _channel_picker(setup: Setup, c: Clip, lo: int, hi: int, default: int, mode: str) -> int:
     """Which channel is drawn in black. Labels stay fixed whatever the view, so the browser keeps
     the choice; the clarity of each channel in view sits on a caption beside it."""
     key = f"channel_{c.sk}"
     st.session_state.setdefault(key, default if 0 <= default < c.n_ch else 0)
     shown = int(st.radio("channel shown", list(range(c.n_ch)), key=key, horizontal=True,
-                         format_func=lambda k: c.names[k]))
-    filtered = c.d.point_band_hz is not None and bool(st.session_state.get("band_passed", True))
-    trace = _ui.trace(c.ref, c.d, filtered)
-    clar = clarity(trace, lo, hi, _ui.noise(c.ref, c.d, filtered))
-    st.caption("clarity in view (peak over the channel's own noise; higher is clearer) · "
-               + " · ".join(f"{c.names[k]} {clar[k]:.0f}" if np.isfinite(clar[k])
-                            else f"{c.names[k]} flat" for k in range(c.n_ch)))
+                         format_func=lambda k: c.names[k], label_visibility="collapsed"))
+    clar, note = clarity_in_view(setup, c, mode, lo, hi)
+    st.caption(f"{note} · " + " · ".join(f"{c.names[k]} {clarity_text(clar[k])}"
+                                          for k in range(c.n_ch)))
     return shown
 
 
 def _marks_list(setup: Setup, c: Clip, editor: dict, ck: str, editable: bool) -> None:
-    """Every mark, with go to, remove and put back, and each proposed point's prominence."""
+    """Every mark, with go to, remove and put back, and each proposed point's prominence,
+    `marking.marks_list_max` to a page: the marks in the view first, marked `· in view`, then
+    the rest in time order."""
     work, props, fs = editor["work"], editor["props"], c.fs
     cap = int(setup.cfg["marking"]["marks_list_max"])
     r = setup.cfg["review"]
@@ -1490,12 +1545,30 @@ def _marks_list(setup: Setup, c: Clip, editor: dict, ck: str, editable: bool) ->
                 items = sorted(set(work.intervals[cls.name]) | set(props.intervals[cls.name]))
             if not items:
                 continue
+            lo, hi = _view_bounds(setup, c)
+
+            def inside(item, lo=lo, hi=hi):
+                return item[-2] > lo and item[0] < hi if len(item) == 3 else lo <= item[0] < hi
+            here = [it for it in items if inside(it)]
+            items = here + [it for it in items if not inside(it)]
+            first, pages = 0, -(-len(items) // cap)
+            if pages > 1:
+                pk = f"rpage_{c.sk}_{cls.name}"
+                if st.session_state.get(f"{pk}_lo") != lo:
+                    st.session_state[pk] = 1        # the view moved: its marks are on page 1
+                    st.session_state[f"{pk}_lo"] = lo
+                st.session_state[pk] = min(int(st.session_state.get(pk, 1)), pages)
+                first = (int(st.number_input(f"{cls.name} marks: page (of {pages})", 1, pages,
+                                             step=1, key=pk)) - 1) * cap
+            page = items[first:first + cap]
+            st.caption(f"{cls.name} marks {first + 1}-{first + len(page)} of {len(items)}, "
+                       f"the {len(here)} in view first")
             prom = None
             if cls.kind == "point" and pe is not None:
-                prom = prominence(pe, np.array([p[0] for p in items]),
+                prom = prominence(pe, np.array([p[0] for p in page]),
                                   round(float(r["prominence_window_s"]) * fs),
                                   float(r["prominence_floor_percentile"]))
-            for j, item in enumerate(items[:cap]):
+            for j, item in enumerate(page):
                 marked = item in (work.points[cls.name] if cls.kind == "point"
                                   else work.intervals[cls.name])
                 proposed = item in (props.points[cls.name] if cls.kind == "point"
@@ -1505,21 +1578,21 @@ def _marks_list(setup: Setup, c: Clip, editor: dict, ck: str, editable: bool) ->
                 what = ("proposed" if marked and proposed else "added or moved" if marked
                         else "removed")
                 extra = f" · {prom[j]:.0f}x floor" if prom is not None else ""
-                a, g, b = st.columns([5, 1, 1])
-                a.write(f"{cls.name} {when_} · {c.names[item[-1]]} · {what}{extra}")
+                a, g, b = st.columns([3, 2, 2])
+                a.write(f"{cls.name} {when_} · {c.names[item[-1]]} · {what}{extra}"
+                        + (" · in view" if inside(item) else ""))
                 tag = f"{c.sk}_{cls.name}_{'_'.join(map(str, item))}"
-                g.button("go to", key=f"go_{tag}", on_click=_go_to, args=(ck, c.key, item[0] / fs))
+                # Each button names its mark, so a screen reader or a glance tells them apart.
+                g.button(f"go to {when_}", key=f"go_{tag}", on_click=_go_to,
+                         args=(ck, c.key, item[0] / fs))
                 if marked:
-                    b.button("remove", key=f"rm_{tag}", disabled=not editable,
+                    b.button(f"remove {when_}", key=f"rm_{tag}", disabled=not editable,
                              on_click=_list_edit, args=(c.key, (cls.name, item, None),
                                                          f"Removed the {cls.name} at {when_}."))
                 else:
-                    b.button("put back", key=f"pb_{tag}", disabled=not editable,
+                    b.button(f"put back {when_}", key=f"pb_{tag}", disabled=not editable,
                              on_click=_list_edit, args=(c.key, (cls.name, None, item),
                                                          f"Put back the {cls.name} at {when_}."))
-            if len(items) > cap:
-                st.caption(f"and {len(items) - cap} more {cls.name} mark(s); step to them with "
-                           f"{KEYS['prev_mark'][0]} and {KEYS['next_mark'][0]}")
         if any(cls.kind == "point" for cls in setup.schema.classes):
             st.caption("Prominence: the point-band envelope at the mark over the clip's quiet "
                        "floor. High means a transient, not necessarily song.")
@@ -1551,7 +1624,7 @@ def toolbar_rows(schema: LabelSchema) -> list[list[tuple[str, str]]]:
     rows = [nav]
     for i in range(0, len(edit), TOOLBAR_ROW_MAX):
         rows.append(edit[i:i + TOOLBAR_ROW_MAX])
-    switches = [(f"drop_{c.hotkey.upper()}", f"No {c.name}") for c in schema.classes]
+    switches = [(f"drop_{c.hotkey.upper()}", f"Clear {c.name}") for c in schema.classes]
     for i in range(0, len(switches), TOOLBAR_ROW_MAX):
         rows.append(switches[i:i + TOOLBAR_ROW_MAX])
     return rows
@@ -1591,12 +1664,14 @@ def _toolbar(setup: Setup, c: Clip, editor: dict, mode: str, lo: int, hi: int,
             elif name in by_drop:
                 k = by_drop[name]
                 has = k.name in editor["work"].marked_classes()
-                slot.button(f"No {k.name}" if has else f"Re-add {k.name}", key=name,
+                proposed = k.name in editor["props"].marked_classes()
+                slot.button(f"Clear {k.name}" if has else f"Re-add {k.name}", key=name,
                             on_click=_toggle_class, args=(c.key, k.name),
-                            shortcut=f"Shift+{k.hotkey.upper()}", width="stretch",
-                            disabled=not editable,
+                            shortcut=f"Shift+{k.hotkey.upper()}", width="stretch", wrap=True,
+                            disabled=not editable or (not has and not proposed),
                             help=(f"Remove every {k.name} mark" if has else
-                                  f"Put the proposed {k.name} marks back"))
+                                  f"Put the proposed {k.name} marks back" if proposed else
+                                  f"No {k.name} was proposed on this clip"))
             else:
                 slot.button(label, key=name, shortcut=KEYS[name][0], width="stretch",
                             **actions[name])
@@ -1635,9 +1710,7 @@ def _decision_row(setup: Setup, c: Clip, editor: dict, live: pd.Series | None,
         return
     work = editor["work"]
     drawn = ed.signature(work)
-    asking = bool(state("ask_reject", {}).get(c.key)) and swept < 1.0
-    absent = absent_if_accepted(setup, work)
-    asking_accept = bool(state("ask_accept", {}).get(c.key)) and swept < 1.0 and bool(absent)
+    asking_accept, asking, absent = _asking(setup, c, editor, swept)
     if asking_accept:
         b[0].button("Accept anyway", key=f"accept_anyway_{c.sk}", shortcut=KEYS["accept"][0],
                     width="stretch", on_click=_decide,
@@ -1661,26 +1734,46 @@ def _decision_row(setup: Setup, c: Clip, editor: dict, live: pd.Series | None,
     probs = ed.problems(work, bool(setup.cfg["review"]["exclusive_classes"]), _tol(setup, c.fs))
     for p in probs:
         st.error(f"Accept is refused until this is fixed: {p}.")
-    width = _span_label(float(setup.cfg["review"]["sweep_max_view_s"]))
-    if asking_accept:
-        st.warning(f"Before you accept: the views of {width} or narrower have shown {swept:.0%} "
-                   f"of this clip. Accept records {', '.join(absent)} as checked and absent, so "
-                   f"any {' or '.join(absent)} in the rest of the clip is taught as background. "
-                   f"Step through the rest with {KEYS['step_fwd'][0]}, or press "
-                   f"{KEYS['accept'][0]} again to accept anyway.")
-    if asking:
-        st.warning(f"Before you reject: the views of {width} or narrower have shown {swept:.0%} "
-                   "of this clip. A reject trains the whole clip as silence, so song anywhere "
-                   f"in it is taught as background. Step through the rest with "
-                   f"{KEYS['step_fwd'][0]}, or press {KEYS['reject'][0]} again to reject anyway.")
     present = sorted(work.marked_classes(), key=setup.schema.names.index)
+    if present:
+        free = [k for k in setup.schema.names if k not in present]
+        if free:
+            row = st.columns(len(free) + 1)
+            row[0].caption("Not checked on this clip (recorded neither present nor absent):")
+            for slot, k in zip(row[1:], free, strict=True):
+                slot.checkbox(f"{k} not checked", key=f"unexamined_{c.sk}_{k}")
+    unexamined = unexamined_of(setup, c.key, work)
     st.caption("Accept saves " + (", ".join(f"{_count(work, k)} {k}" for k in present)
                                    if present else "nothing (nothing is marked)")
                + (f" and records {', '.join(absent)} as checked and absent" if absent else "")
+               + (f"; {', '.join(unexamined)} not checked" if unexamined else "")
                + ". Reject saves no marks. Uncertain leaves the clip out."
                + (" Nothing was proposed here: if you see or hear song, mark it, or set the clip "
                   "aside, since a reject teaches that this audio is background."
                   if editor["props"].is_empty() else ""))
+
+
+def _asking(setup: Setup, c: Clip, editor: dict, swept: float) -> tuple[bool, bool, list[str]]:
+    """(Accept asks first, Reject asks first, the classes an accept records absent) for a clip
+    not yet looked over."""
+    absent = absent_if_accepted(setup, editor["work"], c.key)
+    accept = bool(state("ask_accept", {}).get(c.key)) and swept < 1.0 and bool(absent)
+    reject = bool(state("ask_reject", {}).get(c.key)) and swept < 1.0
+    return accept, reject, absent
+
+
+def ask_text(setup: Setup, kind: str, swept: float, absent: list[str]) -> str:
+    """What the status line says while Accept or Reject waits for a second press."""
+    width = _span_label(float(setup.cfg["review"]["sweep_max_view_s"]))
+    seen = f"the views of {width} or narrower have shown {swept:.0%} of this clip"
+    if kind == ACCEPT:
+        return (f"Before you accept: {seen}. Accept records {', '.join(absent)} as checked and "
+                f"absent, so any {' or '.join(absent)} in the rest is taught as background. "
+                f"Step through the rest ({KEYS['step_fwd'][0]}), or press {KEYS['accept'][0]} "
+                "again to accept anyway.")
+    return (f"Before you reject: {seen}. A reject trains the whole clip as silence, so song "
+            f"anywhere in it is taught as background. Step through the rest "
+            f"({KEYS['step_fwd'][0]}), or press {KEYS['reject'][0]} again to reject anyway.")
 
 
 def _count(work: mk.Marks, name: str) -> int:
@@ -1730,6 +1823,7 @@ def _pile(setup: Setup, rs: ReviewState) -> None:
               key="next_open")
     key = order[i - 1]
     _on_clip_change(setup, key)
+    _ui.scroll_to_top_on(f"{PILE}:{key}")
     c = _load_clip(setup, key)
     sk = setup.key(key)
     live = rs.rows.get(key)
@@ -1748,8 +1842,8 @@ def _pile(setup: Setup, rs: ReviewState) -> None:
         editor = _editor(setup, c, props, live)
     except (OSError, ValueError) as exc:
         _messages()
-        st.error(f"The marks saved for clip {sk} cannot be read: {safe(setup, exc)} Do not edit "
-                 "them by hand; 'Change decision' is refused until this is fixed.")
+        st.error(f"The marks saved for clip {sk} cannot be read: {_ui.sentence(safe(setup, exc))} "
+                 "Do not edit them by hand; 'Change decision' is refused until this is fixed.")
         return
     _views_sidebar(setup, c)
     _help(setup, c)
@@ -1758,24 +1852,35 @@ def _pile(setup: Setup, rs: ReviewState) -> None:
     if mode != MOVE and (mode not in setup.schema.names or decided is not None):
         mode = st.session_state["mode"] = MOVE
     lo, hi = _view_bounds(setup, c)
-    editable = decided is None and (mode == MOVE or (hi - lo) / c.fs <= _edit_span(setup) + 1e-9)
+    st.session_state["_fs"] = c.fs
+    editable = decided is None and (mode == MOVE or (
+        (hi - lo) / c.fs <= _edit_span(setup) + 1e-9 and hi - lo <= _max_click_samples(setup)))
     swept = _swept(setup, c, lo, hi)
     note = setup.project.cands.note_of(key)
-    st.markdown(_checklist(setup, c, editor, swept, decided)
-                + f" · decided {len(decided_keys)} of {n_all} · view "
-                + _span_label((hi - lo) / c.fs) + (" · practice set" if setup.practice else "")
-                + (f" · {note}" if note else ""))
+    st.sidebar.markdown(_checklist(setup, c, editor, swept, decided)
+                        + f"  \ndecided {len(decided_keys)} of {n_all} · view "
+                        + _span_label((hi - lo) / c.fs)
+                        + (" · practice set" if setup.practice else "")
+                        + (f"  \n{note}" if note else ""))
+    if decided is None:
+        st.sidebar.caption(EDITS_NOTE)
     text, colour, advice = _status(setup, c, mode, _channel(c), editor, decided, editable)
+    if decided is None:
+        asking_accept, asking_reject, absent = _asking(setup, c, editor, swept)
+        if asking_accept or asking_reject:
+            text = ask_text(setup, ACCEPT if asking_accept else REJECT, swept, absent)
+            colour, advice = ASK_COLOUR, ""
     _ui.status_line(f"{text} {advice}" if advice else text, colour)
     if editor.get("restored") and decided is None:
         st.info("This clip opened with the marks it was saved with, not the proposals.")
     _messages()
     seen_id = last_row_id(read_decisions(setup.paths), key)
     own_id = last_own_id(read_decisions(setup.paths), setup.reviewer)
-    _decision_row(setup, c, editor, live, decided, swept, seen_id, own_id)
     _toolbar(setup, c, editor, mode, lo, hi, decided is None)
-    channel = _channel_picker(c, lo, hi, setup.project.cands.channel_of(key) or 0)
+    channel = _channel_picker(setup, c, lo, hi, setup.project.cands.channel_of(key) or 0, mode)
     _view(setup, c, editor, lo, hi, channel, mode, editable, True, sk)
+    # Under the view, so the view and its status line fit the window; the keys work anywhere.
+    _decision_row(setup, c, editor, live, decided, swept, seen_id, own_id)
     _envelope_panel(setup, c, editor, lo, hi, channel)
     _pointer_panel(setup, c, editor, channel)
     _audio(c, lo, hi, channel)
@@ -1786,14 +1891,17 @@ def _pile(setup: Setup, rs: ReviewState) -> None:
 
 def _messages() -> None:
     """This run's message, here beside the controls where the person is looking, and any posted
-    while drawing."""
+    while drawing. A question the status line asks is also toasted."""
+    toast = st.session_state.pop("_toast", None)
+    if toast:
+        st.toast(toast)
     _ui.show_flash(st.session_state.pop("_message", None), toast=False)
     _ui.show_flash(_ui.take_flash())
 
 
 def _unshowable(setup: Setup, key: str, sk: str, why: str, live: pd.Series | None) -> None:
     """A clip that cannot be shown: say why, and offer to set it aside."""
-    st.error(f"{why} Set it aside and tell whoever runs the project.")
+    st.error(f"{_ui.sentence(why)} Set it aside and tell whoever runs the project.")
     if live is None:
         st.button("Set this clip aside (Uncertain)", key="set_aside", on_click=_set_aside,
                   args=(setup, key))
@@ -1836,12 +1944,10 @@ def _views_sidebar(setup: Setup, c: Clip) -> None:
 def _help(setup: Setup, c: Clip | None) -> None:
     with st.sidebar.expander("Keys and help", key="help"):
         st.markdown(_ui.key_table(key_rows(setup)))
-        st.caption("Each button also shows its key. Keys pause while a box or tick has focus; "
-                   "click a chart to resume. The status line above the view always says what "
-                   "the next click does.")
+        st.caption(f"Each button also shows its key. {ALT_NOTE} " + KEYS_PAUSE
+                   + " The status line above the view always says what the next click does.")
         if c is not None:
-            st.caption(f"Spectrogram black is {c.d.floor_below_median_db:g} dB or more below "
-                       "the clip's median; plain noise has scattered black cells too.")
+            st.caption(_ui.colour_note(c.d))
 
 
 def _write_url(mode: str, i: int, c: Clip | None, setup: Setup) -> None:
@@ -1908,9 +2014,16 @@ SPOT_WHY = ("Accepting a detector's marks takes one click, so some accepted clip
             " started with, its grouping included. Only clips checked in order count, from the "
             "start of the order, and a skip counts as wrong. A verdict that finds the clip wrong "
             "keeps it out of training until its marks change, or a later round finds them good; "
-            "Skip, and Not song on a rejected clip, leave it training as decided. Only a Good can"
-            " be undone, and only before its group has a result. You re-check your own decisions,"
-            " so the result covers slips, not a habit of misreading.")
+            "a skip leaves it training as decided. Only a Good can be undone, and only before "
+            "its group has a result; every other verdict asks for a second press. You re-check "
+            "your own decisions, so the result covers slips, not a habit of misreading.")
+
+
+def _why_spot() -> None:
+    """The reason for the spot-check, folded to one line."""
+    with st.expander("Why a spot-check: accepted clips can be wrong, and this estimates how "
+                     "many", expanded=False):
+        st.markdown(SPOT_WHY)
 
 
 def _checked_in(setup: Setup, rs: ReviewState, stratum: Stratum) -> set[str]:
@@ -1955,6 +2068,34 @@ def _record_verdict(setup: Setup, key: str, verdict: str, decision: Decision,
     undo = (f"{KEYS['undo'][0]} undoes it until its group has a result." if verdict == GOOD
             else "A verdict that counts as wrong stays on record.")
     flash("success", f"Clip {screen_key(key, setup.audit_seed)}: {label} saved. {undo}")
+
+
+def verdict_keys(schema: LabelSchema) -> dict[str, str]:
+    """Each verdict's key: its place in `verdict_vocabulary`, the same on every clip, whichever
+    verdicts that clip is offered."""
+    return dict(zip(verdict_vocabulary(schema), VERDICT_KEYS, strict=False))
+
+
+def _press_verdict(verdict: str, setup: Setup, key: str, decision: Decision, stratum: Stratum,
+                   first_look: str, order: list[str], decision_id: str, round_no: int) -> None:
+    """Good is saved at once. Any other verdict cannot be undone, so its first press only asks,
+    and a second press, after `review.min_decision_gap_s`, saves it."""
+    asked = state("ask_verdict", {})
+    tag = (key, decision_id, round_no)
+    if verdict != GOOD and asked.get(tag) != verdict:
+        asked.clear()
+        asked[tag] = verdict
+        st.session_state["_last_verdict_at"] = datetime.now(UTC)
+        st.session_state["_toast"] = sure_text(setup.schema, verdict)
+        return
+    if _too_soon("_last_verdict_at", _gap(setup)):
+        # Checked before the question is cleared, so a double press leaves it asking and the
+        # next press after the gap records the verdict.
+        flash("warning", "Ignored a verdict pressed straight after the last one.")
+        return
+    asked.pop(tag, None)
+    _record_verdict(setup, key, verdict, decision, stratum, first_look, order, decision_id,
+                    round_no)
 
 
 def _undo_verdict(setup: Setup, seen_id: str) -> None:
@@ -2014,7 +2155,8 @@ def _round_controls(setup: Setup, rs: ReviewState, stratum: Stratum, failed: boo
             st.caption(f"Offered because round {r} is clean but does not cover the clips decided "
                        f"after its order was fixed. Round {r + 1} checks every decided clip of the "
                        "groups whose pile is closed, in a new order, with its own share of the "
-                       f"error. The clips round {r} covered keep training while it runs.")
+                       f"error. The clips round {r} covered keep training while it runs. Starting "
+                       "a round cannot be undone.")
         return
     r = rs.round_of(stratum.key)
     waiting = setup.project.waiting_for_new_round(stratum, rs)
@@ -2025,7 +2167,7 @@ def _round_controls(setup: Setup, rs: ReviewState, stratum: Stratum, failed: boo
                    f"order has been reopened or decided again since, so round {r + 1} checks the "
                    f"current decisions in a new order while round {r} stays on record. A clip "
                    "decided again with the marks found wrong stays out of training until a later "
-                   "round finds it good.")
+                   "round finds it good. Starting a round cannot be undone.")
         return
     st.caption(f"Round {r} cannot pass. A new round can start once every clip in its order has "
                f"been reopened or decided again in the review pile; {len(waiting)} still stand "
@@ -2047,12 +2189,18 @@ def _report(setup: Setup, rs: ReviewState, stratum: Stratum, order: list[str]) -
             box = st.success if rep.passed else st.warning if rep.failed else st.info
             box(verdict)
         if stratum.kind == REJECT and rep.counted:
-            share, unread = missed_seconds(rep.counted, lambda k: _seconds_of(setup, k))
-            st.caption(f"{share:.1%} of the seconds in the {len(rep.counted)} counted clip(s) "
-                       "lie in a clip counted as wrong"
-                       + (f"; {unread} counted clip(s) could not be read and are left out" if
-                          unread else "") + ".")
+            got = wrong_clip_seconds(rep.counted, lambda k: _seconds_of(setup, k))
+            st.caption(wrong_seconds_text(got))
         _round_controls(setup, rs, stratum, rep.failed)
+
+
+def wrong_seconds_text(got) -> str:
+    """The reject stratum's seconds line: how much of the counted audio lies in wrong clips."""
+    out = (f"{got.wrong_s:.1f} of {got.counted_s:.1f} s in {got.n_wrong} of {got.n_counted} "
+           "counted clips lie in a clip counted as wrong")
+    if got.n_unread:
+        out += f"; {got.n_unread} counted clip(s) could not be read and are left out"
+    return out + "."
 
 
 def _seconds_of(setup: Setup, key: str) -> float | None:
@@ -2080,9 +2228,8 @@ def _spot(setup: Setup, rs: ReviewState) -> None:
     order = setup.project.order(stratum, rs)
     checked = _checked_in(setup, rs, stratum) & set(order)
     round_no = rs.round_of(stratum.key)
-    with st.expander("Why a spot-check", expanded=not checked):
-        st.markdown(SPOT_WHY)
     if not order:
+        _why_spot()
         st.subheader(f"{MODE_LABELS[SPOT]} · {stratum.label}")
         cov = setup.project.coverage(stratum, rs)
         if cov.undecided:
@@ -2114,20 +2261,26 @@ def _spot(setup: Setup, rs: ReviewState) -> None:
     sb.button("next clip not checked", on_click=set_state, args=("spot_i", nxt or i),
               disabled=nxt is None, shortcut=KEYS["next_open"][0], width="stretch",
               key="snext_open")
-    _report(setup, rs, stratum, order)
     key = order[i - 1]
     sk = screen_key(key, setup.audit_seed)
-    st.subheader(f"{MODE_LABELS[SPOT]} · clip {i} of {n} · key {sk}")
-    st.caption(f"checked {len(checked)} of {n} in this stratum · {stratum.label}")
-    _messages()
     own = last_own_id(read_verdicts(setup.paths), setup.reviewer, "verdict_id")
-    u = st.columns([2, 4])
-    u[0].button("↶ Undo last verdict", key="vundo", shortcut=KEYS["undo"][0], width="stretch",
-                on_click=_undo_verdict, args=(setup, own), disabled=not own)
+    sb.button("↶ Undo last verdict", key="vundo", shortcut=KEYS["undo"][0], width="stretch",
+              on_click=_undo_verdict, args=(setup, own), disabled=not own)
+    sb.caption(f"checked {len(checked)} of {n} in this stratum · {stratum.label}")
+    _ui.scroll_to_top_on(f"{SPOT}:{skey}:{key}")
+    st.subheader(f"{MODE_LABELS[SPOT]} · clip {i} of {n} · key {sk}")
+    _messages()
+
+    def below() -> None:
+        # The result and the why sit under the clip, so the verdict and the view come first.
+        _report(setup, rs, stratum, order)
+        _why_spot()
+
     decision = rs.decisions.get(key)
     if key in setup.project.redecided(stratum, rs):
         st.info(f"Clip {sk} was decided again after it entered this round's order. This check "
                 f"counts as wrong for round {round_no}, so there is nothing to judge here.")
+        below()
         _write_url(SPOT, i, None, setup)
         return
     if decision is None or not stratum.holds(decision,
@@ -2137,6 +2290,7 @@ def _spot(setup: Setup, rs: ReviewState) -> None:
         st.info(f"A verdict found clip {sk} wrong here on an earlier decision, so that slip "
                 f"stays counted in this stratum. The clip now stands as {now}, outside this "
                 "stratum, so there is nothing more to check here.")
+        below()
         _write_url(SPOT, i, None, setup)
         return
     c = _load_clip(setup, key)
@@ -2144,9 +2298,10 @@ def _spot(setup: Setup, rs: ReviewState) -> None:
     common = (setup, key, SKIP, decision, stratum, "", order, str(rs.rows[key]["decision_id"]),
               round_no)
     if isinstance(c, str):
-        st.error(f"{c} It cannot be judged, so record a skip. A skip counts as wrong in this "
-                 "round.")
+        st.error(f"{_ui.sentence(c)} It cannot be judged, so record a skip. A skip counts as wrong "
+                 "in this round.")
         st.button("Skip this clip", key="vskip", on_click=_record_verdict, args=common)
+        below()
         return
     c = replace(c, sk=sk)
     path = setup.paths.annotation(key)
@@ -2160,6 +2315,7 @@ def _spot(setup: Setup, rs: ReviewState) -> None:
                  "nothing on screen could be judged. Decide the clip again in the review pile; "
                  "record a skip here.")
         st.button("Skip this clip", key="vskip", on_click=_record_verdict, args=common)
+        below()
         return
     editor = {"work": saved, "props": saved, "undo": [], "pending": None}
     st.session_state["mode"] = MOVE
@@ -2189,11 +2345,14 @@ def _spot(setup: Setup, rs: ReviewState) -> None:
                    "the verdict.")
     else:
         _verdict_row(setup, key, decision, stratum, look or "", order, checked, rs, round_no)
-    channel = _channel_picker(c, lo, hi, setup.project.cands.channel_of(key) or 0)
+    channel = _channel_picker(setup, c, lo, hi, setup.project.cands.channel_of(key) or 0, MOVE)
     _view(setup, c, editor, lo, hi, channel, MOVE, False, not blind_first, f"spot_{sk}")
+    if not blind_first and key not in checked:
+        _verdict_notes(setup, key, look or "")
     _envelope_panel(setup, c, editor, lo, hi, channel, not blind_first)
     _audio(c, lo, hi, channel)
     _survey(setup, c, editor, lo, hi, channel, not blind_first)
+    below()
     _write_url(SPOT, i, c, setup)
 
 
@@ -2222,29 +2381,49 @@ def _verdict_row(setup: Setup, key: str, decision: Decision, stratum: Stratum, l
                         "verdict only, and only a Good before its group has a result.",
                         _ui.VIEW_COLOUR)
         return
-    if decision.kind == REJECT:
+    offered = set(verdicts_for(decision, setup.schema))
+    keys = verdict_keys(setup.schema)
+    decision_id = str(rs.rows[key]["decision_id"])
+    asked = state("ask_verdict", {}).get((key, decision_id, round_no))
+    if asked in offered:
+        _ui.status_line(sure_text(setup.schema, asked), ASK_COLOUR)
+    elif decision.kind == REJECT:
         _ui.status_line("Rejected: no marks. Look and listen for any song the reject would teach "
                         "as background, then give a verdict.", _ui.VIEW_COLOUR)
     else:
         _ui.status_line(f"{decision.label()}. Are the marks right, and is nothing missed? Give a "
                         "verdict.", _ui.VIEW_COLOUR)
-    if look:
-        st.caption(f"Your first look: {look.replace('|', ', ')}.")
-    st.caption(VERDICT_CAPTION)
-    vs = verdicts_for(decision, setup.schema)
+    args = (setup, key, decision, stratum, look, order, decision_id, round_no)
+    vs = list(labels)
     for start in range(0, len(vs), TOOLBAR_ROW_MAX):
         cols = st.columns(TOOLBAR_ROW_MAX)
         for j, v in enumerate(vs[start:start + TOOLBAR_ROW_MAX]):
-            idx = start + j
-            label = "✓ Correct" if v == "good" and decision.kind == REJECT else labels[v]
-            kw = {"shortcut": VERDICT_KEYS[idx]} if idx < len(VERDICT_KEYS) else {}
-            cols[j].button(label, key=f"v_{v}_{sk}", width="stretch",
-                           help=verdict_help(v, setup.schema), on_click=_record_verdict,
-                           args=(setup, key, v, decision, stratum, look, order,
-                                 str(rs.rows[key]["decision_id"]), round_no), **kw)
+            label = "✓ Correct" if v == GOOD and decision.kind == REJECT else labels[v]
+            sure = v == asked and v in offered
+            kw = {"shortcut": keys[v]} if v in keys else {}
+            cols[j].button(f"Sure? {label}" if sure else label, key=f"v_{v}_{sk}",
+                           width="stretch", disabled=v not in offered,
+                           type="primary" if sure else "secondary",
+                           help=verdict_help(v, setup.schema), on_click=_press_verdict,
+                           args=(v, *args), **kw)
+
+
+def sure_text(schema: LabelSchema, verdict: str) -> str:
+    """What the status line says while a verdict waits for its second press."""
+    what = verdict_vocabulary(schema)[verdict]
+    return (f"Sure? Press {verdict_keys(schema).get(verdict, 'it')} again to record {what!r}. It "
+            "counts this clip as wrong and cannot be undone.")
+
+
+def _verdict_notes(setup: Setup, key: str, look: str) -> None:
+    """What the verdicts mean, under the view."""
+    if look:
+        st.caption(f"Your first look: {look.replace('|', ', ')}.")
+    st.caption(VERDICT_CAPTION)
     review_key = setup.key(key)
-    st.caption("A verdict that finds this clip wrong keeps it out of training; Skip, and Not song "
-               "on a rejected clip, do not. Only a Good can be undone. A verdict does not change "
+    st.caption("A verdict that finds this clip wrong keeps it out of training; a skip does not. "
+               "Only a Good can be undone; any other verdict cannot, so it asks for a second "
+               "press. A verdict does not change "
                f"the decision; to change the marks, open key {review_key} in the review pile (the "
                "sidebar's 'go to key'). Once its place in the order is fixed, deciding it again "
                "counts it as wrong in this round, so give the verdict first.")
@@ -2293,8 +2472,7 @@ def _break_reminder(setup: Setup) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     """Draw the review page. Runs inside a Streamlit script run."""
-    st.set_page_config(page_title="drosomark: review", layout="wide")
-    st.markdown(_ui.CSS, unsafe_allow_html=True)
+    _ui.page_setup("drosomark: review")
     message = _ui.take_flash()
     if message:
         st.toast(message[1])      # at once: a click that starts the next run cannot lose it
@@ -2311,7 +2489,8 @@ def main(argv: list[str] | None = None) -> None:
         rs = setup.project.state()
     except (OSError, ValueError) as exc:
         st.error(f"The review records cannot be read, so nothing can be saved: "
-                 f"{safe(setup, exc)} Do not edit them by hand; ask whoever runs the project.")
+                 f"{_ui.sentence(safe(setup, exc))} Do not edit them by hand; ask whoever runs "
+                 "the project.")
         st.stop()
     sb = st.sidebar
     n_dec = sum(k in rs.decisions for k in setup.order)

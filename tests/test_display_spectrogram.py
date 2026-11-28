@@ -49,7 +49,8 @@ def test_panel_edges_that_sit_on_a_bin_are_kept():
 @pytest.mark.parametrize("fs", [8_000, 10_000, 22_050, 44_100, 96_000])
 @pytest.mark.parametrize("which, f_hz", [("point", 330.0), ("interval", 140.0)])
 def test_an_injected_tone_peaks_in_its_own_bin_at_any_rate(fs, which, f_hz):
-    """The brightest row is the bin nearest the tone, and the times are the window centres."""
+    """The brightest row is the bin nearest the tone, and the times are the window centres: the
+    periodic Hann window over samples 0 to nperseg - 1 is centred on sample nperseg / 2."""
     panel = getattr(resolve_display(load_config(), fs), which)
     t, f, db = clip_spectrogram(_tone(f_hz, fs) + 0.01 * np.random.default_rng(fs).standard_normal(
         4 * fs), fs, panel)
@@ -123,14 +124,17 @@ def test_view_cells_tile_the_view_and_the_rows_tile_the_panel():
 
 
 def test_a_view_at_the_clip_start_before_the_first_column_still_gets_its_cell():
-    """The interval panel's first column is centred 40 ms in; its cell spans back to 35 ms."""
+    """The interval panel's first column is centred 40 ms in, the centre of the Hann window over
+    samples 0 to 799; its cell spans back to 35 ms."""
     d = resolve_display(load_config(), FS)
     panel = d.interval
     t, f, db = clip_spectrogram(_tone(150.0, FS), FS, panel)
     cells = spectrogram_cells(t, f, db, panel, 0.035, 0.036, (-100.0, -65.0))
     assert len(cells) == f.size
     assert spectrogram_cells(t, f, db, panel, 0.0, 0.03, (-100.0, -65.0)).empty
-    assert spectrogram_cells(t, f, db, panel, 0.0, 0.035, (-100.0, -65.0)).empty
+    assert t[0] == pytest.approx(0.040)
+    assert spectrogram_cells(t, f, db, panel, 0.0, 0.0350, (-100.0, -65.0)).empty
+    assert len(spectrogram_cells(t, f, db, panel, 0.0, 0.03501, (-100.0, -65.0))) == f.size
 
 
 @pytest.mark.parametrize("fs, nperseg, noverlap, fmin, fmax", [
@@ -149,7 +153,7 @@ def test_the_values_are_scipys_hann_density_spectrogram_on_the_panel_rows(fs, np
     ff, tt, sx = spectrogram(x, fs=fs, window="hann", nperseg=nperseg, noverlap=noverlap,
                              detrend=False, scaling="density", mode="psd")
     keep = (ff >= fmin - 1e-9) & (ff <= fmax + 1e-9)
-    np.testing.assert_array_equal(t, tt)
+    np.testing.assert_allclose(t, tt, rtol=0, atol=1e-12)
     np.testing.assert_array_equal(f, ff[keep])
     np.testing.assert_allclose(db, 10 * np.log10(sx[keep] + 1e-30), rtol=0, atol=1e-10)
 
@@ -222,3 +226,73 @@ def test_cells_and_colour_limits_at_other_rates(fs):
     k = np.argmax(np.abs(f - 300.0) < panel.bin_hz / 2)
     loud = cells[cells["hz"] == f[k]]["db"]
     assert (loud == d.colour_span_db).mean() > 0.9
+
+
+def test_on_a_line_30_db_over_the_median_only_the_row_floor_shows_a_bout():
+    """A steady 150 Hz line far over the clip's median sits at the top of the clip-median scale,
+    so a 1 s bout on it changes nothing drawn; read against its row's own floor it lifts the row
+    by several dB."""
+    from drosomark.display import row_floor
+    panel = resolve_display(load_config(), FS).interval
+    n = 4 * FS
+    t = np.arange(n) / FS
+    bout = (t >= 1.5) & (t < 2.5)
+    x = (np.random.default_rng(7).standard_normal(n) + 10 * np.sin(2 * np.pi * 150 * t + 0.4)
+         + 10 * np.sin(2 * np.pi * 150 * t + 0.4) * bout)
+    tt, f, db = clip_spectrogram(x, FS, panel)
+    r = int(np.argmin(np.abs(f - 150)))
+    ins, out = (tt > 1.6) & (tt < 2.4), (tt < 1.3) | (tt > 2.7)
+    assert np.median(db[r, out]) - np.median(db) > 30, "premise: the line is 30 dB over"
+
+    def shown_change(d):
+        lo, hi = colour_limits(d, 35.0, 10.0)
+        s = np.clip(d[r] - lo, 0, hi - lo)
+        return float(np.median(s[ins]) - np.median(s[out]))
+    assert abs(shown_change(db)) < 0.5
+    assert shown_change(row_floor(db, 10.0)) > 3.0
+
+
+def test_row_floor_takes_away_the_given_percentile_of_each_row():
+    from drosomark.display import row_floor
+    db = np.vstack([np.arange(101.0), 2 * np.arange(101.0)])   # percentile p of row i is (i+1)*p
+    out = row_floor(db, 10.0)
+    np.testing.assert_allclose(out[:, 0], [-10.0, -20.0])
+    np.testing.assert_allclose(out[:, 10], [0.0, 0.0])
+
+
+def test_pool_columns_keeps_a_one_column_spike_and_times_each_block_at_its_middle():
+    from drosomark.display import pool_columns
+    t = np.arange(10) * 0.01 + 0.005
+    db = np.zeros((2, 10))
+    db[1, 7] = 30.0
+    tc, hw, pooled = pool_columns(t, db, 2)
+    np.testing.assert_allclose(pooled, [[0, 0], [0, 30.0]])
+    np.testing.assert_allclose(tc, [(t[0] + t[4]) / 2, (t[5] + t[9]) / 2])
+    np.testing.assert_allclose(hw, [0.025, 0.025])
+    same = pool_columns(t, db, 10)
+    np.testing.assert_array_equal(same[2], db)
+
+
+@pytest.mark.parametrize("n", [200_000, 200_037])
+def test_the_blank_ends_are_where_no_cell_reaches(n):
+    """The interval panel at 10 kHz: 800-sample windows every 100. The first cell starts 350
+    samples in; the last ends at the last whole window's centre plus half a hop."""
+    pytest.importorskip("streamlit")
+    from drosomark.apps._ui import spectrogram_blank
+    panel = resolve_display(load_config(), FS).interval
+    x = np.random.default_rng(0).standard_normal(n)
+    t, f, db = clip_spectrogram(x, FS, panel)
+    cells = spectrogram_cells(t, f, db, panel, -1.0, n / FS + 1, (-100.0, -65.0))
+    head, tail = spectrogram_blank(n, panel)
+    assert cells["t0"].min() == pytest.approx(head / FS)
+    assert n / FS - cells["t1"].max() == pytest.approx(tail / FS, abs=1 / FS)
+    assert head == 350
+
+
+def test_the_pooled_caption_says_how_many_columns_each_holds():
+    pytest.importorskip("streamlit")
+    from drosomark.apps._ui import pool_note
+    panel = resolve_display(load_config(), FS).point
+    assert pool_note(0, 1_000, [panel], 8000) == ""
+    note = pool_note(0, 200_000, [panel], 8000)
+    assert note.startswith("Each spectrogram column drawn is the loudest of about ")

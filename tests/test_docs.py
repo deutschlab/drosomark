@@ -11,20 +11,23 @@ import sys
 import tomllib
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
 from drosomark import cli
 from drosomark.config import load_config
-from drosomark.protocol import ledger, marks, queue, returns
-from drosomark.protocol.review import candidates
+from drosomark.protocol import gold, ledger, marks, queue, returns, score
+from drosomark.protocol.review import candidates, disjoint, training
 from drosomark.protocol.review import ledger as rl
 from drosomark.readers import Hdf5Reader, NpyReader, NpzReader
 
 REPO = Path(__file__).resolve().parents[1]
 DOCS = REPO / "docs"
 README = REPO / "README.md"
-REBUILD = "run python scripts/build_docs.py"
+REBUILD = "run .venv/bin/python scripts/build_docs.py"
+# A name in backticks ending in one of these is a file, such as `export.json`, not a setting.
+FILE_SUFFIXES = {"csv", "json", "md", "txt", "yaml", "zip"}
 _GENERATED = re.compile(r"<!-- generated:([\w-]+) start -->.*?<!-- generated:\1 end -->", re.S)
 
 
@@ -117,8 +120,11 @@ def _expected_key(app, cfg, ref: str) -> str:
         return cfg.schema.get(name).hotkey.upper()
     if kind == "class_all":
         return "Shift+" + cfg.schema.get(name).hotkey.upper()
+    if kind == "verdict":
+        return app.verdict_keys(cfg.schema)[name]
     if ref == "verdicts":
-        return f"{app.VERDICT_KEYS[0]}-{app.VERDICT_KEYS[-1]}"
+        keys = list(app.verdict_keys(cfg.schema).values())
+        return f"{keys[0]}-{keys[-1]}"
     return app.KEYS[ref][0]
 
 
@@ -149,21 +155,7 @@ def test_every_on_screen_label_the_docs_quote_is_in_the_code():
 
 # ------------------------------------------------------------------------------------- columns
 
-def _manifest_columns(tmp_path: Path) -> list[str]:
-    from drosomark.protocol.review.project import ReviewProject
-
-    root = tmp_path / "demo"
-    shutil.copytree(REPO / "examples" / "review_demo", root,
-                    ignore=shutil.ignore_patterns("review"))
-    cfg = load_config(root / "config.yaml")
-    out = ReviewProject.open(cfg, root, cli.clip_files(root)).export_training(tmp_path / "out")
-    header = list(pd.read_csv(out).columns)
-    a = cfg["audit"]
-    return [c for c in header
-            if c not in (a["group_column"], a["cluster_column"], a["bucket_column"])]
-
-
-def _expected_columns(tmp_path: Path) -> dict[str, list[str]]:
+def _expected_columns() -> dict[str, list[str]]:
     n = len(rl.STAMP_COLUMNS)
     assert list(rl.DECISION_COLUMNS[-n:]) == list(rl.STAMP_COLUMNS)
     assert list(rl.AUDIT_COLUMNS[-n:]) == list(rl.STAMP_COLUMNS)
@@ -178,7 +170,11 @@ def _expected_columns(tmp_path: Path) -> dict[str, list[str]]:
         "stamps": list(rl.STAMP_COLUMNS),
         "spot_order": list(rl.ORDER_COLUMNS),
         "spot_rounds": list(rl.ROUND_COLUMNS),
-        "manifest": _manifest_columns(tmp_path),
+        "manifest": list(training.MANIFEST_COLUMNS),
+        "collected": list(returns.COLLECTED_COLUMNS),
+        "gold_manifest": list(gold.MANIFEST_COLUMNS),
+        "score": list(score.COLUMNS),
+        "clips_table": list(disjoint.TABLE_COLUMNS),
     }
 
 
@@ -191,11 +187,30 @@ def _doc_tables() -> dict[str, list[str]]:
     return out
 
 
-def test_every_column_table_in_file_formats_matches_the_code_both_ways(tmp_path):
-    docs, code = _doc_tables(), _expected_columns(tmp_path)
+def test_every_column_table_in_file_formats_matches_the_code_both_ways():
+    docs, code = _doc_tables(), _expected_columns()
     assert set(docs) == set(code), "a columns table is missing from the doc, or not checked"
     for name, cols in code.items():
         assert docs[name] == cols, (name, docs[name], cols)
+
+
+def test_a_real_export_starts_with_the_manifest_columns_and_lists_every_candidate(tmp_path):
+    from drosomark.protocol.review.project import ReviewProject
+
+    root = tmp_path / "demo"
+    shutil.copytree(REPO / "src" / "drosomark" / "examples" / "review_demo", root,
+                    ignore=shutil.ignore_patterns("review"))
+    cfg = load_config(root / "config.yaml")
+    out = ReviewProject.open(cfg, root, cli.clip_files(root)).export_training(tmp_path / "out")
+    got = pd.read_csv(out, dtype=str)
+    cols = list(training.MANIFEST_COLUMNS)
+    assert list(got.columns[:len(cols)]) == cols
+    per_class = [f"{c}_{s}" for c in cfg.schema.names for s in ("proposed", "moved", "added")]
+    assert set(per_class) <= set(got.columns)
+    cands = pd.read_csv(root / "candidates.csv", dtype=str)
+    assert set(cands.columns) <= set(got.columns)
+    assert sorted(got["clip_key"]) == sorted(cands["clip_key"])
+    assert (tmp_path / "out" / "export.json").is_file()
 
 
 def test_the_clip_formats_named_in_file_formats_are_the_readers_defaults():
@@ -225,7 +240,7 @@ def test_every_setting_the_docs_name_exists():
     names = set()
     for p in pages():
         for m in re.findall(r"`([a-z_]+(?:\.[a-z_]+)+)`", by_hand(p)):
-            if m.split(".")[0] in raw:
+            if m.split(".")[0] in raw and m.rsplit(".", 1)[1] not in FILE_SUFFIXES:
                 names.add(m)
     assert len(names) >= 20
     for n in names:
@@ -278,6 +293,51 @@ def test_every_path_a_readme_command_copies_exists():
                 assert (REPO / words[2]).is_dir(), words[2]
 
 
+# ------------------------------------------------------------------- settings blocks in the docs
+
+@pytest.mark.parametrize("block", fenced(DOCS / "configuration.md", "yaml"),
+                         ids=lambda b: b.split(":")[0])
+def test_every_settings_block_in_configuration_passes_check_config_and_both_apps(block, tmp_path):
+    from drosomark.readers import reset_readers
+
+    (module,) = fenced(DOCS / "configuration.md", "python")
+    (tmp_path / "my_rig_reader.py").write_text(module, encoding="utf-8")
+    path = tmp_path / "config.yaml"
+    path.write_text(block, encoding="utf-8")
+    try:
+        assert cli.main(["check-config", str(path), "--rate", "10000"]) == 0
+        if importlib.util.find_spec("streamlit") is not None:
+            from drosomark.apps import mark, review
+
+            schema = load_config(path).schema
+            mark.check_hotkeys(schema)
+            review.check_hotkeys(schema)
+    finally:
+        sys.modules.pop("my_rig_reader", None)
+        reset_readers()
+
+
+def test_the_reader_module_in_configuration_reads_a_clip_the_tools_list(tmp_path):
+    from drosomark.readers import load_clip, reset_readers
+
+    (module,) = fenced(DOCS / "configuration.md", "python")
+    assert cli.main(["init", str(tmp_path / "p")]) == 0
+    root = tmp_path / "p"
+    (root / "my_rig_reader.py").write_text(module, encoding="utf-8")
+    text = (root / "config.yaml").read_text(encoding="utf-8")
+    (root / "config.yaml").write_text(text.replace("readers: []", "readers: [my_rig_reader]"),
+                                      encoding="utf-8")
+    x = (np.arange(4000, dtype="<i2") % 100).astype("<i2")
+    x.tofile(root / "clips" / "rig-01.dat")
+    try:
+        assert cli.main(["queue", "--dir", str(root)]) == 0
+        got, fs = load_clip(root / "clips" / "rig-01.dat")
+        assert fs == 10_000 and got.shape == (1000, 4)
+    finally:
+        sys.modules.pop("my_rig_reader", None)
+        reset_readers()
+
+
 # ------------------------------------------------------------------------------ the detector
 
 def test_the_detector_example_runs_and_writes_a_project_the_review_reads(tmp_path):
@@ -285,7 +345,7 @@ def test_the_detector_example_runs_and_writes_a_project_the_review_reads(tmp_pat
 
     (code,) = fenced(DOCS / "detector-proposals.md", "python")
     subprocess.run([sys.executable, "-c", code], cwd=tmp_path, check=True)
-    root = tmp_path / "my_project"
+    root = tmp_path / "detector_demo"
     cfg = load_config(root / "config.yaml")
     rp = ReviewProject.open(cfg, root, cli.clip_files(root))
     assert rp.cands.keys == ["clip-01"]
@@ -293,7 +353,19 @@ def test_the_detector_example_runs_and_writes_a_project_the_review_reads(tmp_pat
     x, fs = load_clip(root / "clips" / "clip-01.wav")
     got = candidates.read_proposals(rp.paths.proposals("clip-01"), cfg.schema, fs, len(x), 1)
     assert [n for n, _ in got.points["pulse"]] == [2000, 5000, 8000]
+    assert candidates.read_detector(root)["name"] == "toy threshold"
     assert cli.main(["check-config", str(root / "config.yaml"), "--rate", str(fs)]) == 0
+
+
+def test_the_detector_example_refuses_a_folder_that_exists(tmp_path):
+    (code,) = fenced(DOCS / "detector-proposals.md", "python")
+    (tmp_path / "detector_demo").mkdir()
+    (tmp_path / "detector_demo" / "config.yaml").write_text("mine\n")
+    run = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, capture_output=True,
+                         text=True)
+    assert run.returncode != 0 and "already exists" in run.stderr
+    assert (tmp_path / "detector_demo" / "config.yaml").read_text() == "mine\n"
+    assert sorted(p.name for p in (tmp_path / "detector_demo").iterdir()) == ["config.yaml"]
 
 
 # --------------------------------------------------------------------------------- packaging

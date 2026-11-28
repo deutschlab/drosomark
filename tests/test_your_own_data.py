@@ -45,9 +45,9 @@ def guide() -> str:
     return GUIDE.read_text(encoding="utf-8")
 
 
-def write_recording(path: Path) -> None:
+def write_recording(path: Path, seed: int = 1) -> None:
     """Four channels of noise, with a pulse every half second on channel 2."""
-    rng = np.random.default_rng(1)
+    rng = np.random.default_rng(seed)
     n = RECORDING_S * FS
     x = 0.01 * rng.standard_normal((n, N_CH))
     half = int(0.006 * FS)
@@ -177,6 +177,12 @@ def shell(line: str, cwd: Path, capsys, apps: dict[str, Callable]) -> str:
     """Run one shell line from the page; return what a drosomark command printed."""
     words = shlex.split(line, comments=True)
     if words[0] == "drosomark":
+        globbed = []
+        for w in words:       # the shell expands a pattern into the files it matches
+            found = sorted(str(f.relative_to(cwd)) for f in cwd.glob(w)) if "*" in w else [w]
+            assert found, (line, w, "matches nothing")
+            globbed += found
+        words = globbed
         if words[1] in apps:
             apps[words[1]](words[1:])
             return ""
@@ -205,11 +211,13 @@ def test_the_walkthrough_runs_from_a_recording_to_a_signed_off_and_a_reviewed_cl
     pytest.importorskip("streamlit")
     monkeypatch.chdir(tmp_path)
     write_recording(tmp_path / "long_recording.wav")
+    write_recording(tmp_path / "second_recording.wav", seed=2)
     done: dict[str, str] = {}
 
     def mark(words):
-        done["marked"] = mark_one_and_sign_off(tmp_path / "my_project",
-                                               app_argv(words, tmp_path / "my_project"), clicks)
+        where = tmp_path / words[words.index("--dir") + 1]
+        done["marked_in"] = where
+        done["marked"] = mark_one_and_sign_off(where, app_argv(words, where), clicks)
 
     def review(words):
         done["decided"] = decide_one(tmp_path / "my_review",
@@ -227,7 +235,7 @@ def test_the_walkthrough_runs_from_a_recording_to_a_signed_off_and_a_reviewed_cl
             printed.append((step[1], shell(step[1], tmp_path, capsys,
                                            {"mark": mark, "review": review})))
 
-    clips = sorted(p.name for p in (tmp_path / "my_clips").iterdir())
+    clips = sorted(p.name for p in (tmp_path / "my_clips").glob("*.wav"))
     assert clips == [f"long_recording_{s * FS:010d}.wav" for s in (0, 20, 40)]
     for c in clips:
         rate, x = wavfile.read(tmp_path / "my_clips" / c)
@@ -242,25 +250,44 @@ def test_the_walkthrough_runs_from_a_recording_to_a_signed_off_and_a_reviewed_cl
     progress = [out for line, out in printed if line.startswith("drosomark progress")]
     assert progress[0].startswith("a1: 1 of 3 signed off, 2 to go")
     assert progress[-1].startswith("a1: 1 of 3 signed off, 2 to go")
-    assert list((tmp_path / "returned").glob("return_a1_*.zip"))
+    # The annotator marked in their hand-out; the owner's copy has the marks by collecting them.
+    assert done["marked_in"] == tmp_path / "handout_a1"
+    assert list((tmp_path / "handout_a1" / "returns").glob("return_a1_*.zip"))
+    assert (project / "annotations" / "a1" / f"{done['marked']}_annotations.csv").is_file()
 
     review = tmp_path / "my_review"
     proposed = pd.read_csv(review / "proposals" / f"{done['decided']}_proposals.csv")
     assert len(proposed) >= 30 and set(proposed["channel"]) == {2}
     cands = pd.read_csv(review / "candidates.csv", dtype=str)
     assert list(cands.columns) == ["clip_key", "channel"] and set(cands["channel"]) == {"2"}
-    assert sorted(cands["clip_key"]) == [c.removesuffix(".wav") for c in clips]
+    review_clips = sorted(p.name for p in (tmp_path / "my_review_clips").glob("*.wav"))
+    assert review_clips == [f"second_recording_{s * FS:010d}.wav" for s in (0, 20, 40)]
+    assert sorted(cands["clip_key"]) == [c.removesuffix(".wav") for c in review_clips]
+    # The test set and the training set share no recording.
+    marked = set(pd.read_csv(project / cli.QUEUE_FILE, dtype=str)["clip_key"])
+    assert marked and not marked & set(cands["clip_key"])
     assert load_config(review / "config.yaml")["channels"]["count"] == N_CH
     dec = pd.read_csv(review / "review" / "decisions.csv", dtype=str)
     assert list(dec["clip_key"]) == [done["decided"]]
     manifest = pd.read_csv(tmp_path / "my_training_set" / "manifest.csv", dtype=str)
-    assert list(manifest["clip_key"]) == [done["decided"]]
+    assert sorted(manifest["clip_key"]) == sorted(cands["clip_key"])
+    row = manifest.set_index("clip_key").loc[done["decided"]]
+    assert row["decision"] == "accept" and row["status"] == "held" and row["trains"] == "False"
+    assert not (manifest["trains"] == "True").any()
+    # Each project's clips.csv names its own recording, and the hand-out is one annotator's.
+    table = pd.read_csv(project / "clips.csv", dtype=str)
+    assert set(table["recording"]) == {"long_recording.wav"}
+    assert set(pd.read_csv(review / "clips.csv", dtype=str)["recording"]) == \
+        {"second_recording.wav"}
+    assert (tmp_path / "handout_a1" / "config.yaml").is_file()
 
 
 def test_collecting_a_return_into_another_copy_restores_the_sign_off(tmp_path, monkeypatch,
                                                                      capsys):
-    """The page's collect script, run on a fresh copy of the project, brings in one return."""
-    (code,) = [s[2] for s in steps(guide()) if s[:2] == ("save", "collect_returns.py")]
+    """`collect`, as the page runs it, brings one return into a fresh copy of the project."""
+    (line,) = [s[1] for s in steps(guide())
+               if s[0] == "shell" and s[1].startswith("drosomark collect")]
+    assert shlex.split(line)[1:4] == ["collect", "--dir", "my_project"]
     monkeypatch.chdir(tmp_path)
     src = tmp_path / "theirs"
     assert cli.main(["init", str(src), "--annotators", "a1"]) == 0
@@ -275,10 +302,10 @@ def test_collecting_a_return_into_another_copy_restores_the_sign_off(tmp_path, m
     shutil.copytree(src, tmp_path / "my_project",
                     ignore=shutil.ignore_patterns("annotations", "returns"))
     (tmp_path / "my_project" / "annotations").mkdir()
-    (tmp_path / "collect_returns.py").write_text(code, encoding="utf-8")
+    zips = [str(z) for z in sorted((tmp_path / "returned").glob("return_a1_*.zip"))]
+    assert len(zips) == 1
     for _ in range(2):        # collecting twice adds nothing
-        subprocess.run([sys.executable, "collect_returns.py"], cwd=tmp_path, check=True,
-                       capture_output=True)
+        assert cli.main(["collect", "--dir", "my_project", *zips]) == 0
     capsys.readouterr()
     assert cli.main(["progress", "--dir", "my_project", "--annotator", "a1"]) == 0
     assert capsys.readouterr().out.startswith("a1: 1 of 2 signed off, 1 to go")
@@ -300,16 +327,20 @@ def test_the_cutting_recipe_gives_every_short_window_its_own_file(tmp_path):
     rate = 8_000
     x = np.arange(3 * rate * 2, dtype=np.int16).reshape(-1, 2)
     wavfile.write(tmp_path / "long_recording.wav", rate, x)
-    run = subprocess.run([sys.executable, "cut_clips.py"], cwd=tmp_path, check=True,
-                         capture_output=True, text=True)
+    run = subprocess.run([sys.executable, "cut_clips.py", "long_recording.wav", "my_clips"],
+                         cwd=tmp_path, check=True, capture_output=True, text=True)
     printed = run.stdout.split()
-    files = sorted(p.name for p in (tmp_path / "my_clips").iterdir())
+    files = sorted(p.name for p in (tmp_path / "my_clips").glob("*.wav"))
     n = rate // 2
     assert len(printed) == len(set(printed)) == len(files) == 6
     assert files == sorted(printed) == [f"long_recording_{i * n:010d}.wav" for i in range(6)]
     for i, f in enumerate(files):
         np.testing.assert_array_equal(wavfile.read(tmp_path / "my_clips" / f)[1],
                                       x[i * n:(i + 1) * n])
+    table = pd.read_csv(tmp_path / "my_clips" / "clips.csv", dtype=str)
+    assert list(table["clip_key"]) == [f.removesuffix(".wav") for f in files]
+    assert list(table["start_sample"]) == [str(i * n) for i in range(6)]
+    assert set(table["n_samples"]) == {str(n)} and set(table["recording"]) == {"long_recording.wav"}
 
 
 def test_the_look_over_counts_in_step_2_follow_from_the_defaults():
@@ -323,8 +354,8 @@ def test_the_look_over_counts_in_step_2_follow_from_the_defaults():
     assert max(float(s) for s in cfg["marking"]["spans_s"]) == window
 
 
-def test_the_collect_script_takes_two_annotators_and_ignores_an_older_zip_after_a_newer(
-        tmp_path, monkeypatch):
+def test_collect_takes_two_annotators_and_ignores_an_older_zip_after_a_newer(
+        tmp_path, monkeypatch, capsys):
     from drosomark.protocol.returns import package_return
 
     monkeypatch.chdir(tmp_path)
@@ -350,11 +381,12 @@ def test_the_collect_script_takes_two_annotators_and_ignores_an_older_zip_after_
              [("k1", "2026-11-02T10:00:00+00:00"), ("k2", "2026-11-02T10:00:00+00:00")])
     zip_from("a2", "20261101T120000Z", {"k2_annotations.csv": empty},
              [("k2", "2026-11-01T12:00:00+00:00")])
-    (tmp_path / "collect_returns.py").write_text(saved("collect_returns.py"))
 
     def collect() -> str:
-        return subprocess.run([sys.executable, "collect_returns.py"], cwd=tmp_path, check=True,
-                              capture_output=True, text=True).stdout
+        capsys.readouterr()
+        zips = [str(z) for z in sorted((tmp_path / "returned").glob("return_*.zip"))]
+        assert cli.main(["collect", "--dir", str(p), *zips]) == 0
+        return capsys.readouterr().out
 
     collect()
     hidden.rename(tmp_path / "returned" / hidden.name)     # the older zip arrives last

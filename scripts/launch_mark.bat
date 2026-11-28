@@ -56,7 +56,7 @@ goto found
 :found
 %RUN% -c "import drosomark" >nul 2>nul
 if errorlevel 1 (
-    set "MSG=drosomark is not installed for this Python. Install it with: pip install drosomark[app]"
+    set "MSG=drosomark is not installed for this Python. Install it from the drosomark folder with: python -m pip install .[app]"
     goto fail
 )
 

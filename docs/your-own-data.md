@@ -1,11 +1,12 @@
 # Your own data, step by step
 
 This guide takes your own recordings to a first marked and signed-off clip (steps 1 to 8), and
-to a first reviewed clip (step 9). Run every command from the folder that holds your recording.
+to a first reviewed clip (step 9). Run every command from the folder that holds your recordings.
 Each step says what you see when it worked, and the error you are most likely to meet instead.
 
-The examples use a four-channel recording at 10 kHz called `long_recording.wav`. Change the
-names and numbers to yours.
+The examples use two four-channel recordings at 10 kHz: `long_recording.wav`, cut into clips to
+mark by hand, and `second_recording.wav`, cut into clips to review. Change the names and numbers
+to yours.
 
 ## Words used here
 
@@ -38,13 +39,21 @@ names and numbers to yours.
 - **floor**: in the review app, a clip's quiet level, a low percentile of its own band
   envelope. <samp>band / floor</samp> and the prominence are read against it.
 - **clarity**: in both apps, the peak in view over that channel's own noise
-  (<samp>clarity (higher is clearer)</samp>). It helps you choose a channel.
+  (<samp>clarity (higher is clearer)</samp>). It helps you choose a channel. The caption gives
+  what Gaussian noise alone reads, so a clarity near it means nothing is there.
 - **prominence**: in the review app's list of marks, how far the point-band envelope at a
   proposed point stands above the floor (<samp>Prominence:</samp>). High means a transient, not
   necessarily song.
-- **crest factor**: in the review app, the peak of the point-band envelope over its mean, read
-  over `review.crest_context_s` (<samp>Crest factor of the point band</samp>). A pulse train
-  reads high, a sustained tone near 1. It is a hint, not a verdict.
+- **crest factor**: in the review app, the peak of the point-band envelope over its mean
+  (<samp>Crest factor of the point band</samp>). It is read over the first interval mark in view,
+  less `review.crest_edge_trim_s` at each end and at least `review.crest_min_s` long, or else over
+  `review.crest_context_s` around the view; the caption names the span. A pulse train reads high
+  and a sustained tone low: above `review.crest_point_min` reads as transients, below
+  `review.crest_interval_max` as none, each cut raised to what noise alone stays under in a
+  window of that length. It is not read where the window's peak is under
+  `review.crest_floor_mult` times the clip's floor, since noise alone can crest as high as a
+  pulse train. Over a pure sine bout the point band stays near its floor, so the crest is usually
+  not read there. It is a hint, not a verdict.
 - **census**: a spot-check group whose every clip in the round's order has a verdict, none
   skipped. It is judged on its exact share of wrong clips, with no bound.
 
@@ -70,32 +79,37 @@ you save it:
 Save this as `cut_clips.py`:
 
 ```python
+import sys
 from pathlib import Path
 
 from scipy.io import wavfile
 
-recording = Path("long_recording.wav")   # one long recording, any number of channels
-out = Path("my_clips")                   # where the clips go
+recording = Path(sys.argv[1])            # one long recording, any number of channels
+out = Path(sys.argv[2])                  # where the clips go
 window_s = 20.0                          # the length of each clip, in seconds
 
 rate, x = wavfile.read(recording)        # x is (samples, channels), in the recorded order
 n = round(window_s * rate)
 out.mkdir(exist_ok=True)
+table = ["clip_key,recording,start_sample,n_samples"]   # where each clip came from
 for start in range(0, len(x) - n + 1, n):
-    name = f"{recording.stem}_{start:010d}.wav"   # named by the sample it starts at
-    wavfile.write(out / name, rate, x[start:start + n])
-    print(name)
+    key = f"{recording.stem}_{start:010d}"          # named by the sample it starts at
+    wavfile.write(out / f"{key}.wav", rate, x[start:start + n])
+    table.append(f"{key},{recording.name},{start},{n}")
+    print(f"{key}.wav")
+(out / "clips.csv").write_text("\n".join(table) + "\n")
 ```
 
-and run it:
+and run it on the recording you will mark:
 
 ```bash
-python cut_clips.py
+python cut_clips.py long_recording.wav my_clips
 ```
 
 It prints one name per clip, such as `long_recording_0000200000.wav` for the clip that starts at
 sample 200000, 20 s in at 10 kHz, and writes the clips into `my_clips/`. The part at the end
-shorter than one window is left out.
+shorter than one window is left out. `my_clips/clips.csv` records the recording and the span of
+each clip, so that step 9 can check that the test set and the training set share no sound.
 
 Each clip is named by the sample it starts at, not by the second. A sample number is exact at
 any rate and any window length, so two clips never get one name, even with windows shorter than
@@ -113,6 +127,12 @@ A few things to choose:
   defaults. A clip twice as long takes twice as long to look over.
 - **Channel order.** A mark records its channel by number, 0 being the first column. Keep the
   channels in the same order in every clip, and name them once in the settings (step 4).
+- **Test and training clips.** Clips you mark by hand to test a detector, and clips you review
+  to train it, come from different recordings, or from different rigs or days when sessions share
+  their acoustics. Clips from one recording share its noise, its fly and its microphones, so a
+  detector tested on clips from a recording it was trained on scores higher than it will on new
+  ones. Decide which recordings go to which side before you run `init`; this guide marks clips of
+  `long_recording.wav` and reviews clips of `second_recording.wav`.
 - **Names.** A clip's file name without its extension is its clip key. It may hold only ASCII
   letters, digits, `.`, `_` and `-`, so a recording called `long recording.wav` gives keys the
   tools refuse:
@@ -132,6 +152,7 @@ recordings are not WAV files, [file-formats.md](file-formats.md) says what a `.n
 ```bash
 drosomark init my_project --annotators a1,a2
 cp my_clips/*.wav my_project/clips/
+cp my_clips/clips.csv my_project/
 ```
 
 `init` prints the files it made: `config.yaml`, `clips/`, `annotations/`, an empty
@@ -222,7 +243,7 @@ since a new queue would hand the clips out differently:
 
 <!-- error:queue-started -->
 ```text
-drosomark queue: error: marking has started here: …/annotations/a1 holds files (e.g. …). Nothing was written. Each annotator is assigned a part of the queue, so a new queue would move clips between annotators. Keep the queue you have.
+drosomark queue: error: marking has started here: annotations/a1 holds files (e.g. …). Nothing was written. Each annotator is assigned a part of the queue, so a new queue would move clips between annotators. Keep the queue you have.
 ```
 
 The other common refusal is one clip saved in two formats; keep one of the files:
@@ -242,10 +263,19 @@ as `my_project/convention.md`, with your own rules:
 
 CONVENTION VERSION: `v1`
 
-- Mark each pulse at its largest excursion, on the channel where it is clearest.
-- Mark each sine bout from where the tone starts to where it stops.
+- Pulse: click the largest positive or negative excursion of the band-passed trace, once per
+  pulse, on the clearest channel.
+- Sine: mark each bout from where the tone starts to where it stops, read on the waveform of the
+  clearest channel, not on the spectrogram. A gap shorter than ___ ms stays inside one bout.
+  Sine and pulse do not overlap.
+- Not song: a line at a multiple of the mains frequency that runs through the whole clip.
+  During copulation: ___. Female song, flight tone, grooming, footfalls and knocks: ___.
+- Something seen but not marked: add a timed note.
 - A clip with no song is signed off with no marks.
 ```
+
+Fill in each `___` before anyone marks: the tool does not choose these for you.
+[marking.md](marking.md#what-to-mark) says what each rule is for.
 
 Then change the existing `convention:` block in `my_project/config.yaml` to:
 
@@ -271,10 +301,21 @@ drosomark check-config: error: …/convention.md has no version line matching 'C
 Add the line `` CONVENTION VERSION: `v1` ``. When you change the rules, change the version too.
 Save the file with LF line endings; a copy with Windows (CRLF) line endings is refused.
 
-## 7. Open the marking app
+## 7. Hand out a copy and open the marking app
+
+Each annotator works in their own copy of the project, clips included, and you keep yours apart
+from theirs. Make one for each annotator with `handout`, and send it, for example as a zip:
 
 ```bash
-drosomark mark --dir my_project --annotator a1
+drosomark handout --dir my_project --annotator a1 --out handout_a1
+```
+
+A hand-out holds the clips, the settings, the convention, the queue and that annotator's own
+marks and sign-offs, and nobody else's; `handout` prints what it copied. The annotator opens
+the marking app in their copy:
+
+```bash
+drosomark mark --dir handout_a1 --annotator a1
 ```
 
 The terminal says `Marking as a1` and gives the address, and a browser tab opens on the first
@@ -306,73 +347,67 @@ drosomark progress: error: …/annotation_queue.csv was edited after `drosomark 
 
 ## 8. Sign off, check progress and send the work back
 
-Each annotator works in their own copy of the whole project folder, clips included. Send each
-one a copy of `my_project`, for example as a zip; they run the commands below in their copy and
-send back what `pack` writes.
-
 Mark every event in the clip. Then tick <samp>I have checked the whole clip for …</samp> for
 each class and press <samp>Sign off this clip</samp>. The app checks that you have looked over
 the whole clip first, and offers <samp>Show the first part not yet shown</samp> if you have not.
 
-From the terminal:
+The annotator, in their copy:
 
 ```bash
-drosomark progress --dir my_project --annotator a1
-drosomark pack --dir my_project --annotator a1
+drosomark progress --dir handout_a1 --annotator a1
+drosomark pack --dir handout_a1 --annotator a1
 ```
 
-`progress` shows `a1: 1 of 3 signed off, 2 to go` and the next clip in the queue. `pack` writes
-one zip into `my_project/returns/` with your marks and your own sign-offs, and prints the path
-to send back. An annotator with nothing marked yet has nothing to pack:
+`progress` shows `a1: 1 of 3 signed off, 2 to go` and the next clip in the queue; a clip whose
+marks changed since its sign-off does not count. `pack` writes one zip into
+`handout_a1/returns/` with the annotator's marks and their own sign-offs, and prints the path to
+send back. An annotator with nothing marked yet has nothing to pack:
 
 <!-- error:pack-empty -->
 ```text
 drosomark pack: error: …/annotations/a2 is not a folder, so there is nothing to send back.
 ```
 
-To collect the returns, put the zips you receive in a folder called `returned`, next to your own
-copy of the project. Save this as `collect_returns.py`:
-
-```python
-from pathlib import Path
-
-from drosomark.config import load_config
-from drosomark.protocol.returns import collect_return
-
-project = Path("my_project")
-cfg = load_config(project / "config.yaml")
-for archive in sorted(Path("returned").glob("return_*.zip")):
-    print(collect_return(archive, project, cfg).line())
-```
-
-and run it, then check where each annotator stands:
+You collect the zips you receive into your own copy, then check where each annotator stands:
 
 ```bash
-mkdir -p returned
-cp my_project/returns/*.zip returned/
-python collect_returns.py
+drosomark collect --dir my_project handout_a1/returns/return_a1_*.zip
 drosomark progress --dir my_project --annotator a1
 ```
 
 Each zip is named for one annotator, and only that annotator's folder and sign-offs are taken
-from it; a zip that holds anything else is refused whole. The marks go into
-`annotations/<id>/`, and the sign-offs into `annotations/reviewed.csv`, under the same lock the
-tools use. A sign-off replaces an earlier one for the same clip and person only when it is
-newer, and a zip packed before the last one taken from the same person leaves their marks as
-they are, so the order the zips arrive in does not matter. `annotations/collected.csv` records
-the newest zip taken from each person.
+from it; a zip that holds anything else is refused whole, and the other zips are still
+collected. The marks go into `annotations/<id>/`, and the sign-offs into
+`annotations/reviewed.csv`, under the same lock the tools use. A sign-off replaces an earlier
+one for the same clip and person only when it is newer, and a zip packed before the last one
+taken from the same person leaves their marks as they are, so the order the zips arrive in does
+not matter. `annotations/collected.csv` records the newest zip taken from each person.
+Collecting warns about clips whose marks changed since their sign-off, and about sign-offs that
+record no sha256 of the marks.
+
+When the marking is done, [scoring.md](scoring.md) shows how to export the signed-off clips as a
+test set, measure the agreement between two annotators and score a detector.
 
 ## 9. Review a detector's proposals instead
 
 When a detector has already found the events, you review its proposals rather than mark from
-scratch. Start a review project and put the clips in:
+scratch. A review set is for training, so cut its clips from a recording that gives no clip to
+the hand-marked test set in `my_project` (step 2). Cut the second recording, start a review
+project and put its clips in:
 
 ```bash
+python cut_clips.py second_recording.wav my_review_clips
 drosomark init my_review --review --annotators r1
-cp my_clips/*.wav my_review/clips/
+cp my_review_clips/*.wav my_review/clips/
+cp my_review_clips/clips.csv my_review/
+drosomark check-disjoint --gold my_project --train my_review
 ```
 
-It prints `config.yaml`, `clips/`, `proposals/`, `candidates.csv` (just its header) and a
+`check-disjoint` reads both `clips.csv` files and refuses, with exit status 1, when the two
+projects share a clip, identical audio under any name, or a recording, and with exit status 2
+when something it was asked to compare cannot be compared. Here they share nothing.
+
+`init` prints `config.yaml`, `clips/`, `proposals/`, `candidates.csv` (just its header) and a
 `README.txt` that says what a detector writes. The review project has its own settings, so give
 it the channels from step 4: change the existing `channels:` block in `my_review/config.yaml` to:
 
@@ -434,8 +469,8 @@ proposals are drawn on the clip. Fix them, then decide the clip: Accept, Reject 
 [reviewing.md](reviewing.md) explains how.
 
 Before you decide, look over the whole clip in views of `review.sweep_max_view_s` or narrower.
-Views count from your first move on the clip, and the **Steps** line shows how much you have
-seen. If you press Reject before that, or Accept while a class would be recorded as absent, the
+Views count from your first move on the clip, and the **Steps** checklist in the sidebar shows
+how much you have seen. If you press Reject before that, or Accept while a class would be recorded as absent, the
 first press only warns, and the button then reads <samp>Reject anyway</samp> or
 <samp>Accept anyway</samp>. A second decision within `review.min_decision_gap_s` of the first
 is taken as a double press and refused: <samp>Ignored a second decision pressed straight after
@@ -449,18 +484,26 @@ decided. In <samp>Accepted clips</samp> you first take a look with the marks hid
 which classes you hear; then the marks are shown and you give a verdict. Round 1 judges each
 group at fixed checkpoints: `drosomark check-config` prints them for your settings, and the
 table in [spot-check.md](spot-check.md) gives them at the defaults. A group with fewer clips
-than the first checkpoint is judged only when every one of its clips is checked. By default no
-training gate is set (`training.hold_strata` is empty and `training.hold_rejects` is off), so a
-decided clip trains at once and `export` does not wait for the spot-check. Then:
+than the first checkpoint is judged only when every one of its clips is checked.
+
+`init --review` turns training gates on: `training.hold_rejects` and `training.hold_strata`
+listing every `absent:<class>` stratum. A reject, and an accept that records a class as absent,
+train only once a spot-check round of their stratum is clean. Then:
 
 ```bash
 drosomark audit-report --dir my_review
 drosomark export --dir my_review --out my_training_set
 ```
 
+The accepted marks follow the detector: it chose the candidates, its false alarms are the
+rejects, and its timing places every point you did not move. Use them to train, never to evaluate
+the detector; evaluate it on the hand-marked clips of `my_project`.
+[reviewing.md](reviewing.md) says more, and how a bucket of clips drawn at random helps.
+
 `audit-report` prints the spot-check's result and how many clips train. `export` copies the
-marks of every clip that trains into `my_training_set/`, with a `manifest.csv`; the audio stays
-in `clips/`. When `candidates.csv` names a clip that has no file in `clips/`, you see:
+marks of every clip that trains into `my_training_set/`; the audio stays in `clips/`. Its
+`manifest.csv` lists every candidate, with a `trains` column: here the accepted clip records sine
+as absent, so it is held until the `absent:sine` stratum is clean, and nothing trains yet. When `candidates.csv` names a clip that has no file in `clips/`, you see:
 
 <!-- error:candidate-no-clip -->
 ```text

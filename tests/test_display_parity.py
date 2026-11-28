@@ -2,6 +2,7 @@
 
 The pinned arrays are the outputs of the display functions on the seeded signals below. At 10 kHz
 every array must match exactly; spectrogram levels match to 1e-10 dB, at 10 and 44.1 kHz.
+Spectrogram column times are scipy's, the Hann window's centre at nperseg / 2.
 """
 from __future__ import annotations
 

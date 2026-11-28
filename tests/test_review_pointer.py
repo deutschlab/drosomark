@@ -223,3 +223,49 @@ def test_the_prominence_window_reaches_half_len_samples_on_both_sides():
 def test_an_empty_envelope_gives_nan_for_every_mark_rather_than_raising():
     got = prominence(np.array([]), np.array([0, 5]), 4, 10)
     assert got.shape == (2,) and np.isnan(got).all()
+
+
+def _through_reader(tmp_path, x, dc=0.0):
+    """`x` plus `dc`, written as .npy and read back as the app reads it: the reader takes the
+    channel's mean away, so a dropout of zeros arrives as a constant run, not as zeros."""
+    from drosomark.readers import load_clip
+    path = tmp_path / "clip.npy"
+    np.save(path, (x + dc)[:, None])
+    (tmp_path / "clip.json").write_text(f'{{"samplerate": {FS}}}')
+    y, fs = load_clip(path)
+    assert fs == FS
+    return y[:, 0]
+
+
+@pytest.mark.parametrize("seed", range(5))
+@pytest.mark.parametrize("dc", [0.0, 1.87])
+def test_a_dropout_read_through_the_reader_does_not_pull_the_floor_down(tmp_path, seed, dc):
+    """0.6 s of exact zeros in a 4 s clip is 15 % of it, over the floor's 10th percentile. After
+    the reader it is a constant, not zero. Taken into the floor it makes the whole live clip read
+    as raised; left out, the steady tone alone is never shaded, and an event elsewhere is still
+    found where it is."""
+    t, x = _clip(seconds=4.0, seed=seed)
+    raw = x.copy()
+    raw[int(2.0 * FS):int(2.6 * FS)] = -dc
+    y = _through_reader(tmp_path, raw, dc)
+    assert not (y[int(2.0 * FS):int(2.6 * FS)] == 0).any(), "premise: the dropout is not zeros"
+    assert unmarked_stretches(y, FS, [], [], CFG) == []
+    _, ratio = floor_trace(y, FS, CFG)
+    live = np.r_[ratio[:int(1.8 * FS)], ratio[int(2.8 * FS):]]
+    assert np.median(live) < CFG["floor_mult"], "the live clip reads as raised"
+    ev = _through_reader(tmp_path, _with_event(t, raw, 0.8, 1.4), dc)
+    got = unmarked_stretches(ev, FS, [], [], CFG)
+    assert len(got) == 1 and abs(got[0][0] - 0.8) < 0.03 and abs(got[0][1] - 1.4) < 0.03, got
+
+
+def test_short_runs_of_one_value_are_kept_in_the_floor():
+    """Quiet integer audio repeats a value for a few samples; only a run of
+    `review.dropout_min_s` (100 samples at 10 kHz) or more is a dropout."""
+    from drosomark.protocol.review.pointer import dropout_mask
+    x = np.random.default_rng(0).standard_normal(1_000)
+    x[100:199] = 0.25
+    x[500:600] = -0.5
+    got = np.flatnonzero(dropout_mask(x, FS, CFG))
+    assert got.tolist() == list(range(500, 600))
+    got = np.flatnonzero(dropout_mask(x, FS, CFG, reach=2))
+    assert got.tolist() == list(range(498, 602))

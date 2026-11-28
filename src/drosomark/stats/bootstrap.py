@@ -3,7 +3,8 @@
 Clips from one recording share faults, so an exact bound over clips is too narrow. Resampling the
 independent unit (a recording, or a rig and day) prices that in. With no cluster column each clip
 is its own cluster and the bootstrap is iid. The percentile quantile is approximate, not a bound,
-and undercovers with fewer than about ten clusters.
+and undercovers with fewer than about ten clusters. In the spot-check it is an extra gate that can
+only block a clean result; it lies outside the checkpoint rule's guarantee and adds nothing to it.
 """
 from __future__ import annotations
 

@@ -1,0 +1,28 @@
+# Line endings are fixed per type, so a checkout on Windows gives the same bytes as on macOS
+# and Linux. A convention file's sha256 is recorded with every sign-off, so it must not change
+# with the platform it was checked out on.
+* text=auto eol=lf
+
+*.md        text eol=lf
+*.csv       text eol=lf
+*.yaml      text eol=lf
+*.yml       text eol=lf
+*.py        text eol=lf
+*.txt       text eol=lf
+*.json      text eol=lf
+*.cff       text eol=lf
+*.toml      text eol=lf
+*.sh        text eol=lf
+*.command   text eol=lf
+.gitignore      text eol=lf
+.gitattributes  text eol=lf
+
+# cmd.exe reads batch files with Windows line endings.
+*.bat       text eol=crlf
+
+*.wav       binary
+*.npz       binary
+*.npy       binary
+*.h5        binary
+*.hdf5      binary
+*.png       binary

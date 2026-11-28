@@ -10,7 +10,8 @@ A generated section sits between two markers in a Markdown file:
     <!-- generated:NAME end -->
 
 The settings reference comes from the comments in `src/drosomark/default.yaml`, the key tables
-from the apps' `KEYS` tables, and the checkpoint table from the spot-check's own functions.
+from the apps' `KEYS` tables, and the checkpoint, pass-chance and finite-group tables from the
+spot-check's own functions.
 """
 from __future__ import annotations
 
@@ -85,7 +86,8 @@ def settings_rows(text: str) -> list[dict]:
             stack.pop()
         path = ".".join([k for _, k in stack] + [key])
         last = {"path": path, "value": [value.strip()] if value.strip() else [],
-                "doc": pending + ([comment] if comment else []), "depth": len(stack)}
+                "doc": pending + ([comment] if comment else []), "above": len(pending),
+                "depth": len(stack)}
         rows.append(last)
         pending = []
         last_col = len(m.group(1)) + len(key) + 1 + col if col >= 0 else -1
@@ -96,6 +98,15 @@ def settings_rows(text: str) -> list[dict]:
         nxt = rows[i + 1] if i + 1 < len(rows) else None
         r["section"] = r["section"] and nxt is not None and nxt["path"].startswith(r["path"] + ".")
     return rows
+
+
+def _doc_text(row: dict) -> str:
+    """A setting's description: the comment lines above it, then its own comment as a new
+    sentence."""
+    above, own = " ".join(row["doc"][:row["above"]]), " ".join(row["doc"][row["above"]:])
+    if not above or not own:
+        return above or own
+    return f"{above.rstrip('.')}. {own[0].upper()}{own[1:]}"
 
 
 def _cell(text: str) -> str:
@@ -120,7 +131,7 @@ def settings_reference() -> str:
         out += ["| setting | default | what it does |", "|---|---|---|"]
         for r in body:
             value = "" if r["section"] else "<br>".join(_code(v) for v in r["value"])
-            out.append(f"| `{r['path']}` | {value} | {_cell(' '.join(r['doc']))} |")
+            out.append(f"| `{r['path']}` | {value} | {_cell(_doc_text(r))} |")
     return "\n".join(out[1:])
 
 
@@ -182,6 +193,47 @@ def checkpoint_table() -> str:
     return "\n".join(out)
 
 
+# Shares of wrong clips below the default tolerance at which the pass-side table is read.
+PASS_SHARES = (0.005, 0.01, 0.02, 0.03, 0.04)
+
+
+def pass_chance_table() -> str:
+    """The chance that round 1's checkpoints call a group clean, at the default settings, when
+    each clip is wrong with the given probability."""
+    from drosomark.config import load_config
+    from drosomark.protocol.review.audit import audit_checkpoints
+    from drosomark.stats.bounds import false_clean_probability
+
+    cfg = load_config()
+    tol = float(cfg["audit"]["tolerance"])
+    rungs = audit_checkpoints(cfg, 1)
+    out = ["| share of wrong clips | chance round 1 calls the group clean |", "|---|---|"]
+    for p in (*PASS_SHARES, tol):
+        out.append(f"| {p:.1%} | {false_clean_probability(rungs, p):.1%} |")
+    return "\n".join(out)
+
+
+# Group sizes and wrong-clip counts at which the finite-group table is read.
+FINITE_SIZES = (130, 160, 193, 300)
+FINITE_WRONG = (1, 2, 3)
+
+
+def finite_pass_table() -> str:
+    """The chance that round 1's checkpoints call a group of a given size clean, with a given
+    number of its clips wrong, at the default settings, before any census."""
+    from drosomark.config import load_config
+    from drosomark.protocol.review.audit import audit_checkpoints
+    from drosomark.stats.bounds import finite_clean_probability
+
+    rungs = list(audit_checkpoints(load_config(), 1))
+    head = " | ".join(f"{w} wrong" for w in FINITE_WRONG)
+    out = [f"| clips in the group | {head} |", "|---|" + "---|" * len(FINITE_WRONG)]
+    for n in FINITE_SIZES:
+        cells = " | ".join(f"{finite_clean_probability(rungs, n, w):.1%}" for w in FINITE_WRONG)
+        out.append(f"| {n} | {cells} |")
+    return "\n".join(out)
+
+
 # ----------------------------------------------------------------------------------- the files
 
 SECTIONS: dict[tuple[str, str], Callable[[], str]] = {
@@ -189,6 +241,8 @@ SECTIONS: dict[tuple[str, str], Callable[[], str]] = {
     ("docs/marking.md", "mark-keys"): mark_keys,
     ("docs/reviewing.md", "review-keys"): review_keys,
     ("docs/spot-check.md", "checkpoints"): checkpoint_table,
+    ("docs/spot-check.md", "pass-chance"): pass_chance_table,
+    ("docs/spot-check.md", "finite-pass"): finite_pass_table,
 }
 
 

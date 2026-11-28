@@ -172,11 +172,12 @@ def problems(work: Marks, exclusive: bool, tol: int) -> list[str]:
 
 
 def hand_classes(work: Marks, proposals: Marks, tol: int) -> tuple[str, ...]:
-    """The classes whose written marks the reviewer authored, in schema order.
+    """The classes recorded as `hand`, in schema order.
 
-    A point class counts once any of its marks is not a proposal. An interval class counts only
-    when none of its intervals is a proposal left within `tol` of both edges: an interval
-    accepted as proposed is the detector's, however many others were drawn beside it.
+    A point class is `hand` when at least one of its marks is not at a proposed sample. An
+    interval class is `hand` only when none of its intervals lies within `tol` of both edges of
+    a proposal. So `hand` says the detector did not author the whole class (points) or any of it
+    (intervals); `mark_origins` says it per mark.
     """
     out = []
     for c in work.schema.classes:
@@ -190,6 +191,56 @@ def hand_classes(work: Marks, proposals: Marks, tol: int) -> tuple[str, ...]:
                             for a, b, _ in mine for pa, pb, _ in proposals.intervals[c.name]):
             out.append(c.name)
     return tuple(out)
+
+
+PROPOSED, MOVED, ADDED = "proposed", "moved", "added"
+ORIGINS = (PROPOSED, MOVED, ADDED)
+
+
+def _claim(pairs: list[tuple[int, int, int]], used_w: set[int], used_p: set[int]) -> list[int]:
+    """Match written marks to proposals one to one, nearest first: `pairs` holds (distance,
+    written index, proposal index); the written indices matched, in the order matched."""
+    out = []
+    for _, i, j in sorted(pairs):
+        if i not in used_w and j not in used_p:
+            used_w.add(i)
+            used_p.add(j)
+            out.append(i)
+    return out
+
+
+def mark_origins(work: Marks, proposals: Marks, tol: int, point_window: int = 0) -> list[str]:
+    """Where each written mark came from, in the row order of `work.to_frame()`. Each proposal
+    accounts for at most one written mark, nearest first.
+
+    `proposed`: a point at a proposed sample, or an interval within `tol` of both edges of a
+    proposal. `moved`: a point within `point_window` samples of a proposal not kept (the same
+    event, placed again), or an interval that overlaps a proposal of its class not matched
+    already. `added`: any other mark.
+    """
+    out = []
+    for c in work.schema.classes:
+        if c.kind == "point":
+            mine = [s for s, _ in work.points[c.name]]
+            props = [s for s, _ in proposals.points[c.name]]
+            exact = [(0, i, j) for i, s in enumerate(mine) for j, p in enumerate(props) if s == p]
+            near = [(abs(s - p), i, j) for i, s in enumerate(mine) for j, p in enumerate(props)
+                    if abs(s - p) <= point_window]
+        else:
+            mine = [(a, b) for a, b, _ in work.intervals[c.name]]
+            props = [(pa, pb) for pa, pb, _ in proposals.intervals[c.name]]
+            exact = [(max(abs(a - pa), abs(b - pb)), i, j) for i, (a, b) in enumerate(mine)
+                     for j, (pa, pb) in enumerate(props)
+                     if abs(a - pa) <= tol and abs(b - pb) <= tol]
+            near = [(abs(a - pa) + abs(b - pb), i, j) for i, (a, b) in enumerate(mine)
+                    for j, (pa, pb) in enumerate(props) if a < pb and pa < b]
+        used_w: set[int] = set()
+        used_p: set[int] = set()
+        same = set(_claim(exact, used_w, used_p))
+        moved = set(_claim(near, used_w, used_p))
+        out += [PROPOSED if i in same else MOVED if i in moved else ADDED
+                for i in range(len(mine))]
+    return out
 
 
 def _count(marks: Marks, name: str) -> int:

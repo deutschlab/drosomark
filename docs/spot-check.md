@@ -20,7 +20,8 @@ event counts as one wrong clip.
 The group is the value of `audit.group_column` (for example a genotype), or one group for all
 clips. Each group is judged on its own, and a stratum passes only when every group in it is
 clean, so that verdict needs no correction for the number of groups. Calling one group clean on
-its own is one of as many tests as there are groups.
+its own is one of as many tests as there are groups. Strata are judged apart in the same way, each
+with its own false-clean budget, so S strata may spend up to S · (1 − conf) between them.
 
 ## Strata
 
@@ -34,12 +35,19 @@ on its own rather than lost in the whole.
 
 A group's clips are shown only once every clip of the group is decided (an uncertain clip counts
 as decided, though it is in no stratum). The group's order in the stratum is then fixed, a seeded
-uniform random shuffle (`audit.seed`), before any of its clips is shown and whether or not the
-round has already failed for another group, so the first clips checked are a simple random sample
-of the group's clips in the stratum, and a clip decided again after it is shown counts as wrong. Only an
+uniform random shuffle, before any of its clips is shown and whether or not the round has already
+failed for another group, so the first clips checked are a simple random sample of the group's
+clips in the stratum, and a clip decided again after it is shown counts as wrong. Only an
 unbroken run of checked clips from the start of the order counts, so checking out of order
 cannot choose the sample. A clip that enters the stratum after its group's order is fixed is not
 covered by that round.
+
+Each group's order seed is drawn from the operating system's random source when that group's
+order is fixed, and kept with the order in `review/spot_order.csv` (`group_seed`). Nobody can
+know a group's order before that group closes, and anyone can repeat it afterwards. The round's
+own seed, in `review/spot_rounds.csv` (`seed_source` says it was drawn), seeds only the cluster
+bootstrap. With `audit.draw_seed` off, every group of a round is ordered by a seed derived from
+`audit.seed` instead, which is known in advance. `audit.seed` also sets the short keys shown on screen.
 
 ## The checkpoints
 
@@ -47,9 +55,12 @@ A group is judged only at fixed checkpoints. With `audit.max_slips` = 2 there ar
 the group is clean with no wrong clip among its first n₀ checked clips, or with at most one
 among its first n₁, or with at most two among its first n₂. Past the last it is not clean.
 
-The checkpoints are placed so that, when each clip is wrong with a probability equal to the
-tolerance, the checkpoint rule calls the group clean with probability at most α, the share of the
-error its round may spend (below). That probability is computed exactly, by binomial recursion over
+The guarantee is about the design, not a model of how clips go wrong: if at least the tolerance
+of the clips in a group's fixed order are wrong, the random shuffle leads the checkpoint rule to
+call the group clean with probability at most α, the share of the error its round may spend
+(below). The checkpoints are placed so that, when each clip is wrong with a probability equal to
+the tolerance, the rule calls the group clean with probability at most α; that binomial chance
+bounds the shuffle's chance for a group of any size, and a census (below) is exact. That probability is computed exactly, by binomial recursion over
 the checkpoints (`false_clean_probability`), and α is spent evenly across them: by checkpoint k the
 rule may have used (k + 1)/(max_slips + 1) of it. A higher true error rate is called clean less
 often, so α bounds every rate at or above the tolerance. Each checkpoint is also at least the sample
@@ -61,11 +72,47 @@ published datasets report, found almost all of them very wide because the inspec
 small, and recommend giving an interval with every error rate. The checkpoints apply exact
 binomial reasoning to a decision rule fixed before checking starts.
 
+The rule is also likely to pass a group that is well below the tolerance. Round 1, at the
+default settings, calls a group clean with these chances when each clip is wrong with the given
+probability:
+
+<!-- generated:pass-chance start -->
+| share of wrong clips | chance round 1 calls the group clean |
+|---|---|
+| 0.5% | 93.2% |
+| 1.0% | 71.4% |
+| 2.0% | 28.1% |
+| 3.0% | 8.3% |
+| 4.0% | 2.1% |
+| 5.0% | 0.5% |
+<!-- generated:pass-chance end -->
+
+These chances hold for a group at least as large as the last checkpoint (193 clips in round 1 at
+the defaults; the checkpoint table is below). A smaller group cannot reach its later checkpoints,
+so it passes at a checkpoint less often and more often needs every clip checked, as a census.
+For a group of a fixed size, with a fixed number of its clips wrong, the chance that round 1
+calls it clean at a checkpoint, before any census, is (`stats.bounds.finite_clean_probability`):
+
+<!-- generated:finite-pass start -->
+| clips in the group | 1 wrong | 2 wrong | 3 wrong |
+|---|---|---|---|
+| 130 | 3.8% | 0.1% | 0.0% |
+| 160 | 21.9% | 4.7% | 1.0% |
+| 193 | 100.0% | 100.0% | 9.2% |
+| 300 | 100.0% | 100.0% | 76.0% |
+<!-- generated:finite-pass end -->
+
+A group not clean at a checkpoint can still be checked in full; the census then calls it clean
+when its share of wrong clips is below the tolerance.
+
 The per-group and pooled upper bounds that `drosomark audit-report` prints are one-sided
 Clopper-Pearson bounds at the round's level, 1 − α_r (99.5% in round 1 at the defaults), the
 level the checkpoints use, over the clips the result rests on. They are read where checking
 stopped, which depends on the data, so they describe the sample and are not exact intervals; the
-guarantee is the checkpoint rule's false-clean chance above.
+guarantee is the checkpoint rule's false-clean chance above. The pooled line, "All groups
+together, sample only", gives a one-sided Clopper-Pearson figure over the pooled sample: it is
+read over the clips each group's result rests on, not weighted by group size, so it describes
+those clips and is not a bound on the stratum.
 
 ## Rounds
 
@@ -73,7 +120,9 @@ A stratum whose round has a group that is not clean is checked again in a new ro
 in the failed round's order has been decided again or reopened. A new round checks every group of
 the stratum again, the clean ones too, in a new seeded order. Round r may spend α_r = (1 − conf) ·
 2⁻ʳ, so while `audit.conf` is unchanged all rounds together spend at most 1 − conf, however many
-there are, and its checkpoints sit further out. A slip found in a round stays counted in that round
+there are, and its checkpoints sit further out. The report adds up what the stratum's stored
+rounds may spend, each at its own settings, and warns when the total is more than the current
+1 − conf allows, which happens when the settings changed between rounds. A slip found in a round stays counted in that round
 after the clip is decided again; the next round judges the new decisions. A new round is also
 offered when every group in the order is clean but clips entered the stratum after their group's
 order was fixed, since only a new round covers them.
@@ -142,8 +191,8 @@ on the stratum, its decided clips train without being checked; the report says s
 
 A clip whose verdict finds it wrong is left out of training until it is decided again, and then
 held while its marks are unchanged, until a later round of the same stratum finds it good with a
-verdict that counts: one in the run checked from the start of the order. A skip, and Not song on
-a rejected clip, leave the clip training as decided.
+verdict that counts: one in the run checked from the start of the order. A skip leaves the clip
+training as decided.
 
 With a training gate (`training.hold_strata`, `training.hold_rejects`), a stratum's clips are
 held until the stratum's current round is clean, and a clip that round's order does not cover

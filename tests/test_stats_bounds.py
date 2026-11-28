@@ -8,7 +8,9 @@ from scipy.stats import beta, binom
 
 from drosomark.stats.bounds import (
     audit_ladder,
+    checkpoints,
     clopper_pearson_upper,
+    false_clean_probability,
 )
 
 # Reference values computed independently for these inputs. They pin the numbers, so any change
@@ -168,10 +170,12 @@ def test_the_ladder_refuses_a_negative_event_count():
         audit_ladder(0.05, 0.95, max_k=-1)
 
 
-def test_a_bound_equal_to_the_tolerance_is_exactly_reached():
-    """At 0 of 1 the 95% bound is exactly 0.95, so a rule that needs it strictly below 0.95
-    does not pass."""
+def test_a_bound_equal_to_the_tolerance_does_not_pass():
+    """At 0 of 1 the 95% bound is exactly 0.95. The ladder needs the bound strictly below the
+    tolerance, so at a tolerance of 0.95 one clip is not enough and two are."""
     assert clopper_pearson_upper(0, 1, 0.95) == 0.95
+    assert audit_ladder(0.95, 0.95, max_k=0) == [2]
+    assert clopper_pearson_upper(0, 2, 0.95) < 0.95
 
 
 def test_the_confidence_level_must_be_given():
@@ -198,10 +202,17 @@ def _false_clean_rate(p, conf, tol, first, last):
     return passed
 
 
-def test_rechecking_after_every_clip_keeps_the_false_clean_rate_near_five_percent():
-    """At the tolerance, looks from 90 to 800 pass a group with probability 0.054 at conf 0.99,
-    0.20 at conf 0.95, and 0.01 for one look at 90.
-    """
+def test_rechecking_after_every_clip_spends_several_times_what_the_checkpoints_do():
+    """Why the checkpoints exist. At the tolerance, re-reading the 99% bound after every clip
+    from 90 to 800 passes a group with probability 0.054, five times 1 - conf, and 0.20 at 95%;
+    one look at 90 spends 0.01. The library's checkpoints at the same settings stay within
+    1 - conf, and its own recursion agrees with this one on a single look."""
     assert _false_clean_rate(0.05, 0.99, 0.05, 90, 800) == pytest.approx(0.0542, abs=5e-4)
     assert _false_clean_rate(0.05, 0.95, 0.05, 90, 800) == pytest.approx(0.1998, abs=5e-4)
-    assert _false_clean_rate(0.05, 0.99, 0.05, 90, 90) == pytest.approx(0.0099, abs=5e-4)
+    one_look = _false_clean_rate(0.05, 0.99, 0.05, 90, 90)
+    assert one_look == pytest.approx(0.0099, abs=5e-4)
+    assert false_clean_probability([90], 0.05) == pytest.approx(one_look, rel=1e-9)
+    for conf in (0.99, 0.95):
+        rungs = checkpoints(0.05, conf, 2, 90)
+        assert false_clean_probability(rungs, 0.05) <= 1 - conf
+        assert _false_clean_rate(0.05, conf, 0.05, 90, 800) > 3 * (1 - conf)

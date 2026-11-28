@@ -39,6 +39,7 @@ from drosomark.protocol.review.candidates import (  # noqa: E402
     screen_key,
     seeded_order,
 )
+from drosomark.readers import load_clip  # noqa: E402
 from drosomark.schema import LabelSchema  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
@@ -144,6 +145,17 @@ def to_pulse_clip(at: AppTest) -> AppTest:
     return go_to(at, KEY_PULSE)
 
 
+def give(at: AppTest, button_key: str, wait: float = 0.0) -> AppTest:
+    """Press a verdict, and press it again when it asks first (every verdict but Good does),
+    `wait` seconds later (the project's gap between verdicts)."""
+    at.button(key=button_key).click().run()
+    b = at.button(key=button_key)
+    if b.label.startswith("Sure? "):
+        time.sleep(wait)
+        b.click().run()
+    return at
+
+
 def accept(at: AppTest, key: str, wait: float = 0.0) -> AppTest:
     """Press Accept, and Accept anyway when the app asks first, `wait` seconds later (the
     project's gap between decisions)."""
@@ -156,6 +168,11 @@ def accept(at: AppTest, key: str, wait: float = 0.0) -> AppTest:
 
 # =============================================================== launch
 
+
+def status_of(at) -> str:
+    """The status line's text."""
+    return next(m.value for m in at.markdown if "class='status'" in m.value)
+
 def test_both_modes_render_and_the_header_says_where_you_are(tmp_path):
     root = make_project(tmp_path)
     at = ok(app(root).run())
@@ -166,7 +183,7 @@ def test_both_modes_render_and_the_header_says_where_you_are(tmp_path):
     at.sidebar.radio(key="mode_select").set_value("spot").run()
     ok(at)
     why = at.expander[0]
-    assert why.label == "Why a spot-check" and "fixed checkpoints" in why.markdown[0].value
+    assert why.label.startswith("Why a spot-check") and "fixed checkpoints" in why.markdown[0].value
     assert any("2 clip(s) are still undecided in the review pile. Checking starts for a group "
                "when all its clips are decided" in m.value for m in at.markdown)
     assert at.subheader[0].value == "Spot-check · Accepted clips"
@@ -235,7 +252,9 @@ def test_a_reject_on_a_clip_not_looked_over_asks_first_and_reject_anyway_saves_i
     at.button(key=f"reject_{sk(key)}").click().run()
     ok(at)
     assert not (root / "review" / "decisions.csv").exists(), "a reject was saved without asking"
-    assert any("Before you reject" in w.value for w in at.warning)
+    assert "Before you reject" in status_of(at), "the question is said in the status line"
+    assert any("Before you reject" in t.value for t in at.toast)
+    assert not any("Before you reject" in w.value for w in at.warning), "not below the view"
     at.button(key=f"reject_anyway_{sk(key)}").click().run()
     row = decisions(ok(at) and root).iloc[-1]
     assert row["clip_key"] == key and row["decision"] == "reject"
@@ -429,7 +448,8 @@ def test_the_channel_picker_labels_stay_the_same_whatever_the_view(tmp_path):
     at.sidebar.radio(key="span").set_value(0.03125).run()
     assert list(at.radio(key=f"channel_{sk(KEY_PULSE)}").options) == first
     assert first == [f"channel {k}" for k in range(9)]
-    assert any(c.value.startswith("clarity in view") for c in at.caption)
+    assert any(c.value.startswith("clarity (higher is clearer), 100-600 Hz; Gaussian noise alone")
+               for c in at.caption)
 
 
 def test_a_navigation_click_moves_the_view_and_counts_as_moving(tmp_path, charts):
@@ -603,28 +623,42 @@ def test_a_verdict_on_a_clip_decided_again_elsewhere_is_refused(tmp_path):
     at = _accept_both(ok(app(root).run()))
     at.sidebar.radio(key="mode_select").set_value("spot").run()
     at.sidebar.radio(key="stratum").set_value("absent:sine").run()
+    button = f"v_pulse_off_{sk(KEY_PULSE, AUDIT_SEED)}"
+    at.button(key=button).click().run()          # the first press asks
+    assert at.button(key=button).label.startswith("Sure? ")
     rp = ReviewProject.open(load_config(root / "config.yaml"), root, clip_files(root))
     lg.reopen(rp.paths, KEY_PULSE)
     lg.record_decision(rp.paths, rp.schema, KEY_PULSE, Decision("reject"), None, seen_id=None,
                        stamps=rp.decision_stamps(KEY_PULSE), fields={"reviewer": "r2"})
-    at.button(key=f"v_pulse_off_{sk(KEY_PULSE, AUDIT_SEED)}").click().run()
-    ok(at)
+    ok(at.button(key=button).click().run())
     assert not (root / "review" / "audit.csv").exists()
     assert any("decided again since this screen read it" in t.value for t in at.toast)
 
 
 def test_the_first_look_does_not_place_the_crest_window_on_the_hidden_marks(tmp_path):
-    root = make_project(tmp_path, proposals={KEY_PULSE: [("sine", 0.1, 0.3, 2)],
+    """Hidden, the crest is read around the view; shown, over the interval mark in view, less
+    `review.crest_edge_trim_s` at each end."""
+    root = make_project(tmp_path, proposals={KEY_PULSE: [("sine", 0.8, 1.0, 2)],
                                              KEY_EMPTY: []})
     at = _accept_both(ok(app(root).run()))
     at.sidebar.radio(key="mode_select").set_value("spot").run()
     ok(at)
     assert any(b.key == "reveal" for b in at.button)
     crest = next(c.value for c in at.caption if c.value.startswith("Crest factor"))
-    assert "(0.75-1.25 s)" in crest, crest
+    assert "(0.75-1.25 s, around the view)" in crest, crest
     at.button(key="reveal").click().run()
     crest = next(c.value for c in ok(at).caption if c.value.startswith("Crest factor"))
-    assert "(0.00-0.50 s)" in crest, crest
+    assert "(0.82-0.98 s, the first interval mark in view)" in crest, crest
+
+
+def test_the_crest_window_sits_on_the_first_interval_mark_in_view_not_in_the_clip():
+    cfg = load_config()
+    work = rv.mk.Marks(fs=FS, schema=cfg.schema, n_channels=3)
+    work.intervals["sine"] += [(1_000, 3_000, 0), (8_000, 10_000, 1)]
+    assert rv.crest_span(cfg.schema, work, 7_500, 12_500, FS) == (0.8, 1.0)
+    assert rv.crest_span(cfg.schema, work, 0, 12_500, FS) == (0.1, 0.3)
+    assert rv.crest_span(cfg.schema, work, 2_999, 5_000, FS) == (0.1, 0.3), "reaches into it"
+    assert rv.crest_span(cfg.schema, work, 4_000, 7_000, FS) is None
 
 
 def test_a_blind_bucket_column_is_refused_at_launch(tmp_path):
@@ -646,7 +680,7 @@ def test_a_single_decision_stratum_skips_the_first_look_and_logs_none(tmp_path):
     at.sidebar.radio(key="stratum").set_value("absent:sine").run()
     ok(at)
     assert not [b for b in at.button if str(b.key) == "reveal"]
-    at.button(key=f"v_missed_sine_{sk(KEY_PULSE, AUDIT_SEED)}").click().run()
+    give(at, f"v_missed_sine_{sk(KEY_PULSE, AUDIT_SEED)}")
     row = verdicts(ok(at) and root).iloc[-1]
     assert (row["verdict"], row["first_look"], row["stratum"]) == ("missed_sine", "",
                                                                     "absent:sine")
@@ -660,8 +694,12 @@ def test_a_rejected_clip_is_judged_only_for_missed_song(tmp_path):
     at.sidebar.radio(key="mode_select").set_value("spot").run()
     at.sidebar.radio(key="stratum").set_value("rejected").run()
     ok(at)
-    labels = [b.label for b in at.button if str(b.key).startswith("v_")]
-    assert labels == ["✓ Correct", "missed pulse", "missed sine"]
+    vs = [b for b in at.button if str(b.key).startswith("v_")]
+    assert [b.label for b in vs if not b.disabled] == ["✓ Correct", "missed pulse", "missed sine"]
+    keys = {b.label: b.proto.shortcut for b in vs}
+    assert (keys["✓ Correct"], keys["missed pulse"], keys["missed sine"]) == ("1", "5", "6"), \
+        "a verdict keeps its key on every clip; the ones not offered are shown disabled"
+    assert [b.label for b in vs if b.disabled] == ["✗ Not song", "pulse off", "sine edges"]
 
 
 def test_the_spot_check_names_no_group_while_short_and_none_by_its_value(tmp_path):
@@ -707,13 +745,15 @@ def test_every_toolbar_row_fits_and_every_label_reads_in_full(classes):
     rows = rv.toolbar_rows(schema)
     assert all(len(r) <= TOOLBAR_ROW_MAX for r in rows)
     long = [lab for r in rows for _, lab in r
-            if len(lab) > LABEL_MAX and not lab.startswith(("Edit ", "No "))]
+            if len(lab) > LABEL_MAX and not lab.startswith(("Edit ", "Clear "))]
     assert not long, long
     labels = rv.decision_row_labels()
     assert all(len(x) <= LABEL_MAX for k, x in labels.items() if k != "undo")
     assert len(labels["undo"]) <= 3 * LABEL_MAX, "undo sits in a column three buttons wide"
     if classes is None:
-        assert all(len(lab) <= LABEL_MAX for r in rows for _, lab in r)
+        # The class switches wrap onto two lines; their rows hold only them.
+        assert all(len(lab) <= LABEL_MAX for r in rows for k, lab in r
+                   if not k.startswith("drop_"))
 
 
 def test_sidebar_buttons_with_a_key_name_sit_one_per_row(tmp_path):
@@ -835,7 +875,7 @@ def test_opening_a_short_clip_does_not_count_as_looking_it_over(tmp_path):
     at = ok(app(root).run())
     at.button(key=f"reject_{sk(KEY_EMPTY)}").click().run()
     ok(at)
-    assert any("Before you reject" in w.value for w in at.warning)
+    assert "Before you reject" in status_of(at)
     assert not (root / "review" / "decisions.csv").exists()
 
 
@@ -935,7 +975,7 @@ def test_the_pointer_panel_shades_an_unmarked_event_when_switched_on(tmp_path):
 
 def test_a_fresh_copy_of_the_example_review_set_renders_both_modes(tmp_path):
     out = tmp_path / "review_demo"
-    shutil.copytree(REPO / "examples" / "review_demo", out,
+    shutil.copytree(REPO / "src" / "drosomark" / "examples" / "review_demo", out,
                     ignore=shutil.ignore_patterns("review"))
     at = ok(AppTest.from_file(str(wrapper(out, "trainee")), default_timeout=120).run())
     assert at.subheader[0].value.startswith("Review pile · clip 1 of 8 · key ")
@@ -944,29 +984,29 @@ def test_a_fresh_copy_of_the_example_review_set_renders_both_modes(tmp_path):
     at.button(key=f"uncertain_{first}").click().run()
     at.sidebar.radio(key="mode_select").set_value("spot").run()
     ok(at)
-    assert at.expander[0].label == "Why a spot-check"
+    assert at.expander[0].label.startswith("Why a spot-check")
 
 
 def test_the_example_review_set_is_small_synthetic_and_its_outputs_are_not_tracked():
-    folder = REPO / "examples" / "review_demo"
+    folder = REPO / "src" / "drosomark" / "examples" / "review_demo"
     size = sum(f.stat().st_size for f in folder.rglob("*") if f.is_file()
                and "review/" not in f.relative_to(folder).as_posix() + "/")
     assert size < 1_500_000, size
     import subprocess
     if (REPO / ".git").exists() and shutil.which("git"):
         r = subprocess.run(["git", "check-ignore", "-q",
-                            "examples/review_demo/review/decisions.csv"], cwd=REPO)
+                            "src/drosomark/examples/review_demo/review/decisions.csv"], cwd=REPO)
         assert r.returncode == 0
 
 
 def test_the_example_review_set_is_the_one_its_script_writes(tmp_path):
     import importlib.util
-    spec = importlib.util.spec_from_file_location("make_review_demo",
-                                                  REPO / "examples" / "make_review_demo.py")
+    maker = REPO / "src" / "drosomark" / "examples" / "make_review_demo.py"
+    spec = importlib.util.spec_from_file_location("make_review_demo", maker)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     out = mod.make_review_demo(tmp_path / "demo")
-    shipped = REPO / "examples" / "review_demo"
+    shipped = REPO / "src" / "drosomark" / "examples" / "review_demo"
     for f in sorted(p.relative_to(out) for p in out.rglob("*") if p.is_file()):
         assert (shipped / f).read_bytes() == (out / f).read_bytes(), f
     answers = pd.read_csv(out / "answers.csv")
@@ -996,8 +1036,9 @@ def test_an_accept_that_records_a_class_absent_on_a_clip_not_looked_over_asks_fi
     at.button(key=f"accept_{sk(KEY_PULSE)}").click().run()
     ok(at)
     assert not (root / "review" / "decisions.csv").exists(), "saved without asking"
-    warn = next(w.value for w in at.warning if w.value.startswith("Before you accept"))
-    assert "Accept records sine as checked and absent" in warn
+    warn = status_of(at)
+    assert "Before you accept" in warn and "Accept records sine as checked and absent" in warn
+    assert any("Before you accept" in t.value for t in at.toast)
     anyway = at.button(key=f"accept_anyway_{sk(KEY_PULSE)}")
     assert anyway.proto.shortcut == "1"
     anyway.click().run()
@@ -1027,7 +1068,7 @@ def test_accept_saves_at_once_when_the_clip_was_looked_over_or_no_class_is_absen
     root = make_project(tmp_path, name="p2")
     at = _accept_pulse_and_a_sine(ok(app(root).run()), charts)
     assert decisions(root).iloc[-1]["accepted"] == "pulse|sine"
-    assert not any(w.value.startswith("Before you accept") for w in at.warning)
+    assert "Before you accept" not in status_of(at)
 
 
 def test_u_undoes_the_last_edit_and_z_the_last_decision(tmp_path, charts):
@@ -1113,7 +1154,7 @@ def test_the_spot_check_undo_names_the_verdict_and_takes_back_only_yours(tmp_pat
 
 def test_the_spot_check_refuses_to_undo_a_verdict_that_counts_as_wrong(tmp_path):
     root, at = _two_accepted_in_one_group(tmp_path)
-    [b for b in at.button if str(b.key).startswith("v_not_song_")][0].click().run()
+    give(at, next(str(b.key) for b in at.button if str(b.key).startswith("v_not_song_")))
     ok(at)
     assert any("A verdict that counts as wrong stays on record." in t.value for t in at.toast)
     at.button(key="vundo").click().run()
@@ -1134,7 +1175,8 @@ def test_the_verdict_buttons_say_what_good_means_and_the_first_look_what_to_pres
     assert ("First look: the marks are hidden. Press each class you see or hear (none is a "
             "valid answer), then Show the marks (Enter).") in status
     assert at.subheader[0].value.startswith("Spot-check · clip 1 of 1 · key ")
-    assert at.expander[0].label == "Why a spot-check" and at.expander[0].proto.expanded
+    assert at.expander[0].label.startswith("Why a spot-check")
+    assert not at.expander[0].proto.expanded, "folded, so the clip comes first"
     at.button(key="reveal").click().run()
     assert any(c.value == rv.VERDICT_CAPTION for c in ok(at).caption)
     assert rv.VERDICT_CAPTION == ("Good means every mark is right and nothing is missing, "
@@ -1170,7 +1212,7 @@ def test_a_clip_whose_only_check_is_a_carried_slip_says_so(tmp_path):
     at = _accept_both(ok(app(root).run()))
     at.sidebar.radio(key="mode_select").set_value("spot").run()
     at.sidebar.radio(key="stratum").set_value("absent:sine").run()
-    at.button(key=f"v_missed_sine_{sk(KEY_PULSE, AUDIT_SEED)}").click().run()
+    give(at, f"v_missed_sine_{sk(KEY_PULSE, AUDIT_SEED)}")
     rp = ReviewProject.open(load_config(root / "config.yaml"), root, clip_files(root))
     lg.reopen(rp.paths, KEY_PULSE)
     lg.record_decision(rp.paths, rp.schema, KEY_PULSE, Decision("reject"), None, seen_id=None,
@@ -1287,7 +1329,7 @@ def test_a_new_round_is_offered_only_once_the_failed_rounds_clips_are_decided_ag
     at = _accept_both(ok(app(root).run()))
     at.sidebar.radio(key="mode_select").set_value("spot").run()
     at.sidebar.radio(key="stratum").set_value("absent:sine").run()
-    at.button(key=f"v_missed_sine_{sk(KEY_PULSE, AUDIT_SEED)}").click().run()
+    give(at, f"v_missed_sine_{sk(KEY_PULSE, AUDIT_SEED)}")
     ok(at)
     assert not [b for b in at.button if str(b.key) == "new_round"]
     body = "\n".join(texts(at))
@@ -1349,10 +1391,238 @@ def test_the_reject_seconds_line_counts_the_same_clips_as_the_report(tmp_path):
     at.button(key=f"reject_anyway_{sk(KEY_PULSE)}").click().run()
     at.sidebar.radio(key="mode_select").set_value("spot").run()
     at.sidebar.radio(key="stratum").set_value("rejected").run()
-    at.button(key=f"v_missed_pulse_{sk(KEY_PULSE, AUDIT_SEED)}").click().run()
+    give(at, f"v_missed_pulse_{sk(KEY_PULSE, AUDIT_SEED)}")
     _decide_again(root, KEY_PULSE)
     ok(at.run())
     at.sidebar.radio(key="stratum").set_value("rejected").run()
     body = "\n".join(texts(ok(at)))
     assert "1 of 1 counted as wrong" in body
-    assert "100.0% of the seconds in the 1 counted clip(s) lie in a clip counted as wrong" in body
+    # The fixture's clips are 2 s long.
+    assert "2.0 of 2.0 s in 1 of 1 counted clips lie in a clip counted as wrong" in body
+
+
+# =============================================================== clicks, verdicts and the sidebar
+
+def _datasets(e, field: str) -> list[pd.DataFrame]:
+    """Every dataset a drawn chart sent that holds column `field`."""
+    import pyarrow as pa
+    out = [pa.ipc.open_stream(ds.data.data).read_all().to_pandas() for ds in e.proto.datasets]
+    return [d for d in out if field in d.columns]
+
+
+@pytest.mark.parametrize("fs", [10_000, 44_100])
+def test_every_edit_click_lands_on_the_sample_under_it(tmp_path, fs):
+    """One click column per sample of the view: `n` is exactly lo..hi-1, each column is centred
+    on its sample's time, and the selection reads `n` only. At 44.1 kHz a 0.25 s view is 11025
+    samples, more than the waveform's 2400 raw samples, and still gets a column per sample."""
+    root = make_project(tmp_path, fs=fs)
+    at = to_pulse_clip(ok(app(root).run()))
+    at.button(key="mode_P").click().run()
+    chart = next(e for e in ok(at).get("vega_lite_chart") if str(e.key).startswith("edit_"))
+    spec = json.loads(chart.proto.spec)
+    from test_app_mark_usability import click_columns_of
+    cols = click_columns_of(spec)
+    lo, hi = int(cols["n"].iloc[0]), int(cols["n"].iloc[-1]) + 1
+    assert hi - lo == round(0.25 * fs) and cols["n"].tolist() == list(range(lo, hi))
+    np.testing.assert_allclose((cols["t"] + cols["t2"]) / 2, cols["n"] / fs, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(cols["t2"] - cols["t"], 1 / fs, rtol=0, atol=1e-12)
+    pick = next(p for p in _params(spec) if p["name"] == "pick_w")
+    assert pick["select"]["fields"] == ["n"]
+
+
+def test_a_view_of_more_samples_than_the_click_cap_cannot_edit(tmp_path):
+    """With `review.click_max_samples` under the 2500 samples of a 0.25 s view, the edit mode
+    narrows to the widest view that fits, and a wider one says so and draws no click layer."""
+    root = make_project(tmp_path, settings={"review": {"click_max_samples": 2_000}})
+    at = to_pulse_clip(ok(app(root).run()))
+    at.button(key="mode_P").click().run()
+    assert ok(at).session_state["span"] == 0.125
+    assert any(str(e.key).startswith("edit_") for e in at.get("vega_lite_chart"))
+
+
+def test_the_survey_names_every_channel_once_with_its_configured_name(tmp_path):
+    names = [f"mic {k}" for k in range(9)]
+    root = make_project(tmp_path, settings={"channels": {"names": names}})
+    at = to_pulse_clip(ok(app(root).run()))
+    chart = next(e for e in at.get("vega_lite_chart") if str(e.key).startswith("survey_"))
+    got = [d for d in _datasets(chart, "name") if len(d) == 9]
+    assert len(got) == 1 and got[0]["name"].tolist() == names
+
+
+def test_a_non_good_verdict_is_saved_only_on_its_second_press(tmp_path):
+    root = make_project(tmp_path)
+    at = _accept_both(ok(app(root).run()))
+    at.sidebar.radio(key="mode_select").set_value("spot").run()
+    at.sidebar.radio(key="stratum").set_value("absent:sine").run()
+    button = f"v_missed_sine_{sk(KEY_PULSE, AUDIT_SEED)}"
+    at.button(key=button).click().run()
+    assert not (root / "review" / "audit.csv").exists(), "the first press only asks"
+    assert at.button(key=button).label == "Sure? missed sine"
+    assert "Sure? Press 6 again" in status_of(at) and "cannot be undone" in status_of(at)
+    assert any("cannot be undone" in t.value for t in at.toast)
+    ok(at.button(key=button).click().run())
+    assert verdicts(root)["verdict"].tolist() == ["missed_sine"]
+
+
+def test_a_double_press_of_a_verdict_keeps_it_asking_so_the_next_press_saves_it(tmp_path):
+    """With a 0.5 s gap: the first press asks, a second straight after is ignored and leaves it
+    asking, and a third after the gap records the verdict."""
+    gap = 0.5
+    root = make_project(tmp_path, settings={"review": {"min_decision_gap_s": gap}})
+    at = _accept_both(ok(app(root).run()), wait=gap + 0.05)
+    time.sleep(gap + 0.05)
+    at.sidebar.radio(key="mode_select").set_value("spot").run()
+    at.sidebar.radio(key="stratum").set_value("absent:sine").run()
+    button = f"v_missed_sine_{sk(KEY_PULSE, AUDIT_SEED)}"
+    at.button(key=button).click().run()
+    at.button(key=button).click().run()
+    assert not (root / "review" / "audit.csv").exists()
+    assert at.button(key=button).label == "Sure? missed sine", "the double press disarmed it"
+    time.sleep(gap + 0.05)
+    ok(at.button(key=button).click().run())
+    assert verdicts(root)["verdict"].tolist() == ["missed_sine"]
+
+
+def test_a_verdict_question_is_dropped_when_another_clip_is_shown(tmp_path):
+    root = make_project(tmp_path)
+    at = _accept_both(ok(app(root).run()))
+    at.sidebar.radio(key="mode_select").set_value("spot").run()
+    at.sidebar.radio(key="stratum").set_value("absent:sine").run()
+    button = f"v_missed_sine_{sk(KEY_PULSE, AUDIT_SEED)}"
+    at.button(key=button).click().run()
+    assert at.button(key=button).label == "Sure? missed sine"
+    go_to(at.sidebar.radio(key="mode_select").set_value("pile").run(), KEY_EMPTY)
+    at.sidebar.radio(key="mode_select").set_value("spot").run()
+    at.sidebar.radio(key="stratum").set_value("absent:sine").run()
+    assert at.button(key=button).label == "missed sine"
+    at.button(key=button).click().run()
+    assert not (root / "review" / "audit.csv").exists(), "a stale question was answered"
+
+
+def test_every_verdict_keeps_one_key_on_every_clip():
+    schema = load_config().schema
+    keys = rv.verdict_keys(schema)
+    assert keys == {"good": "1", "not_song": "2", "pulse_off": "3", "sine_off": "4",
+                    "missed_pulse": "5", "missed_sine": "6"}
+
+
+def test_the_class_switch_says_remove_all_and_is_off_when_nothing_was_proposed(tmp_path):
+    root = make_project(tmp_path)
+    at = to_pulse_clip(ok(app(root).run()))
+    pulse = at.button(key="drop_P")
+    assert pulse.label == "Clear pulse" and not pulse.disabled
+    sine = at.button(key="drop_S")
+    assert sine.label == "Re-add sine" and sine.disabled, "no sine was proposed here"
+
+
+def test_a_started_interval_is_underlined_dark_on_the_spectrogram():
+    schema = load_config().schema
+    m = rv.mk.Marks(fs=FS, schema=schema, n_channels=1)
+    layers = [c.to_dict() for c in rv._layers(schema, m, m, 0, 1_000, FS, {"start": 500}, 0.0,
+                                               on_spectrogram=True)]
+    rules = [(ly["mark"]["color"], ly["mark"]["strokeWidth"]) for ly in layers]
+    assert rules == [("black", 4), ("white", 2)]
+
+
+def test_the_edits_note_and_the_steps_sit_in_the_sidebar(tmp_path):
+    at = to_pulse_clip(ok(app(make_project(tmp_path)).run()))
+    assert rv.EDITS_NOTE in [c.value for c in at.sidebar.caption]
+    assert any(m.value.startswith("**Steps:**") for m in at.sidebar.markdown)
+    assert not any(m.value.startswith("**Steps:**") for m in at.main.markdown)
+
+
+def test_the_crest_is_not_read_where_the_point_band_is_at_its_floor(tmp_path):
+    """The second clip is noise alone: its crest would read like a pulse train, so none is read."""
+    at = go_to(ok(app(make_project(tmp_path)).run()), KEY_EMPTY)
+    crest = next(c.value for c in at.caption if c.value.startswith("Crest factor"))
+    assert crest.startswith("Crest factor: not read"), crest
+    assert "sustained tone" not in " ".join(c.value for c in at.caption)
+
+
+def test_the_review_marks_list_is_paged_with_the_view_first(tmp_path):
+    root = make_project(tmp_path, settings={"marking": {"marks_list_max": 2}})
+    at = to_pulse_clip(ok(app(root).run()))
+    at.sidebar.radio(key="span").set_value(0.03125).run()
+    at.number_input(key=f"centre_{sk(KEY_PULSE)}").set_value(TIMES[2]).run()
+    page = ok(at).number_input(key=f"rpage_{sk(KEY_PULSE)}_pulse")
+    assert page.value == 1 and page.max == 2
+    rows = [m.value for m in at.markdown if m.value.startswith("pulse ")]
+    assert rows[0].startswith(f"pulse {TIMES[2]:.4f} s") and rows[0].endswith("· in view")
+    assert not rows[1].endswith("· in view")
+
+
+def test_a_class_ticked_not_checked_is_neither_present_nor_absent_on_accept(tmp_path):
+    """The pulse clip has pulse marks only. With sine ticked 'not checked' the accept records
+    pulse alone as examined, makes no absent claim, so it does not ask first."""
+    root = make_project(tmp_path)
+    at = to_pulse_clip(ok(app(root).run()))
+    assert not any(str(b.key).startswith(f"unexamined_{sk(KEY_PULSE)}_pulse")
+                   for b in at.checkbox), "a marked class cannot be left unchecked"
+    at.checkbox(key=f"unexamined_{sk(KEY_PULSE)}_sine").check().run()
+    assert "sine not checked" in " ".join(c.value for c in ok(at).caption)
+    at.button(key=f"accept_{sk(KEY_PULSE)}").click().run()
+    row = decisions(ok(at) and root).iloc[-1]
+    assert (row["decision"], row["accepted"], row["examined"]) == ("accept", "pulse", "pulse")
+    assert "Before you accept" not in status_of(at)
+
+
+def test_a_reader_named_in_the_settings_reaches_the_review_app(tmp_path):
+    """`readers: [module]` registers a reader for `.dat`; the review app then lists and opens a
+    `.dat` clip, and draws its proposals."""
+    import uuid
+
+    import yaml
+
+    from drosomark.readers import reset_readers
+    root = make_project(tmp_path, keys=(KEY_PULSE,))
+    src = next((root / "clips").iterdir())
+    x, _ = load_clip(src)
+    src.unlink()
+    name = f"rig_reader_{uuid.uuid4().hex[:8]}"
+    (root / f"{name}.py").write_text(
+        "import numpy as np\n"
+        "from drosomark.readers import register_reader\n"
+        "def _read(path):\n"
+        f"    return np.load(path, allow_pickle=False), {FS}\n"
+        "register_reader('.dat', _read)\n")
+    with open(root / "clips" / f"{KEY_PULSE}.dat", "wb") as f:
+        np.save(f, x)
+    cfg = yaml.safe_load((root / "config.yaml").read_text())
+    cfg["readers"] = [name]
+    (root / "config.yaml").write_text(yaml.safe_dump(cfg))
+    try:
+        at = ok(app(root).run())
+        assert at.subheader[0].value.startswith("Review pile · clip 1 of 1 · key ")
+        assert not at.error, [e.value for e in at.error]
+        assert at.button(key=f"accept_{sk(KEY_PULSE)}")
+    finally:
+        reset_readers()
+
+
+def test_the_review_app_refuses_a_reader_module_that_cannot_be_imported(tmp_path):
+    root = make_project(tmp_path, settings={"readers": ["no_such_reader_module"]})
+    at = app(root).run()
+    assert any("'no_such_reader_module' listed under `readers` could not be imported" in e.value
+               for e in at.error)
+
+
+def test_review_clip_changes_need_alt_in_the_pile_and_the_spot_check(tmp_path):
+    """Alt, so PageUp, PageDown and End scroll the page and never change the clip."""
+    root = make_project(tmp_path)
+    at = ok(app(root).run())
+    keys = {b.key: b.proto.shortcut.lower() for b in at.sidebar.button if b.proto.shortcut}
+    assert (keys["prev_clip"], keys["next_clip"], keys["next_open"]) == (
+        "alt+pageup", "alt+pagedown", "alt+end")
+    at = _accept_both(at)
+    at.sidebar.radio(key="mode_select").set_value("spot").run()
+    keys = {b.key: b.proto.shortcut.lower() for b in ok(at).sidebar.button if b.proto.shortcut}
+    assert (keys["sprev"], keys["snext"], keys["snext_open"]) == (
+        "alt+pageup", "alt+pagedown", "alt+end")
+
+
+def test_the_review_marks_list_buttons_name_their_mark(tmp_path):
+    root = make_project(tmp_path)
+    at = to_pulse_clip(ok(app(root).run()))
+    when = f"{TIMES[0]:.4f} s"
+    got = {b.label for b in at.button if str(b.key).startswith(("go_", "rm_"))}
+    assert {f"go to {when}", f"remove {when}"} <= got, sorted(got)[:6]

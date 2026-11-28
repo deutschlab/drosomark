@@ -333,11 +333,16 @@ def test_the_review_settings_at_10_and_44_1_khz():
     r = resolve_review(load_config(), 10_000)
     assert (r.spectrogram_ceiling_hz, r.interval_panel_hz) == (1000.0, (90.0, 260.0))
     assert (r.interval_panel_span_db, r.min_decision_gap_s) == (30.0, 1.0)
-    assert (r.crest_context_s, r.crest_point_min, r.crest_interval_max) == (0.5, 6.0, 3.0)
+    assert (r.crest_context_s, r.crest_point_min, r.crest_interval_max) == (0.5, 3.0, 2.0)
+    assert (r.crest_floor_mult, r.prominence_floor_percentile) == (3.0, 10.0)
+    assert (r.crest_min_s, r.crest_edge_trim_s, r.crest_null_quantile) == (0.15, 0.02, 0.99)
+    # 10 ms of one value is a dropout; the 120-190 Hz order-4 band settles in about 103 ms.
+    assert (r.dropout_min_len, r.envelope_settling_len) == (100, 1028)
     assert r.envelope_point_band_hz == (200.0, 400.0)
     assert r.envelope_interval_band_hz == (120.0, 190.0)
-    assert (r.envelope_butter_n, r.envelope_smooth_len) == (4, 50)
-    assert resolve_review(load_config(), 44_100).envelope_smooth_len == 220
+    # 5 ms is 50 and 220.5 samples; each is made odd so the moving average stays centred.
+    assert (r.envelope_butter_n, r.envelope_smooth_len) == (4, 51)
+    assert resolve_review(load_config(), 44_100).envelope_smooth_len == 221
 
 
 def test_a_review_ceiling_above_the_nyquist_frequency_is_refused():
@@ -366,6 +371,10 @@ def test_review_envelopes_are_resolved_only_for_the_kinds_the_project_marks(tmp_
     ("review: {crest_context_s: 0}\n", "crest_context_s must be a positive"),
     ("review: {crest_interval_max: 7}\n", "crest_interval_max \\(7\\) must be below"),
     ("review: {crest_point_min: -1}\n", "crest_point_min must be a positive"),
+    ("review: {crest_null_quantile: 1}\n", "crest_null_quantile must lie in \\(0, 1\\)"),
+    ("review: {crest_min_s: 0}\n", "crest_min_s must be a positive"),
+    ("review: {dropout_min_s: 0}\n", "dropout_min_s must be a positive"),
+    ("review: {crest_edge_trim_s: -1}\n", "crest_edge_trim_s must be a number >= 0"),
     ("review: {envelope: {point_band_hz: [400, 200]}}\n", "envelope.point_band_hz must be"),
     ("review: {envelope: {interval_band_hz: 150}}\n", "envelope.interval_band_hz must be"),
     ("review: {envelope: {butter_n: 0}}\n", "envelope.butter_n must be a positive whole"),

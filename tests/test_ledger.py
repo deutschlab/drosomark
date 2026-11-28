@@ -13,8 +13,11 @@ import pytest
 from drosomark._io import file_lock
 from drosomark.config import load_config
 from drosomark.protocol.ledger import (
+    CHANGED,
+    CURRENT,
     REVIEW_COLUMNS,
     REVIEW_LEDGER,
+    UNVERIFIED,
     SignOffRefused,
     count_double_annotated,
     own_ledger_rows,
@@ -22,6 +25,7 @@ from drosomark.protocol.ledger import (
     read_ledger_from_config,
     sign_off,
     sign_off_from_config,
+    signed_state,
 )
 from drosomark.protocol.queue import assigned_clip_keys
 from drosomark.schema import LabelSchema
@@ -44,7 +48,7 @@ def row(**kw):
 
 
 def write_ledger(path, rows, columns=REVIEW_COLUMNS):
-    pd.DataFrame(rows, columns=list(columns)).to_csv(path, index=False)
+    pd.DataFrame(rows, columns=list(columns)).to_csv(path, index=False, lineterminator="\n")
     return path
 
 
@@ -69,7 +73,7 @@ def annotations(ledger, annotator, keys=QUEUE, body=""):
     for k in keys:
         f = d / f"{k}_annotations.csv"
         if not f.exists():
-            f.write_text(HEADER_ROW + body, encoding="utf-8")
+            f.write_text(HEADER_ROW + body, encoding="utf-8", newline="\n")
     return d
 
 
@@ -509,13 +513,26 @@ def test_the_ledger_lock_excludes_another_process(tmp_path):
 
 # ------------------------------------------------------- sign-off: the annotation files are read
 
-def test_a_clip_with_no_annotation_file_is_refused(ledger, conv):
+def test_a_clip_with_no_marks_file_is_signed_off_as_examined_and_empty(ledger, conv):
     folder = annotations(ledger, "a1", keys=["kq"])
-    with pytest.raises(SignOffRefused, match="no annotation file for ka"):
-        sign_off(ledger, "a1", ["kq", "ka"], schema=SCHEMA, annotators=ROSTER, queue_keys=QUEUE,
+    res = sign_off(ledger, "a1", ["kq", "ka"], schema=SCHEMA, annotators=ROSTER, queue_keys=QUEUE,
+                   assigned=QUEUE, annotator_dir=folder, clip_rate=lambda _k: FS,
+                   duplicate_warn_ms=5.0, convention_version="v1", convention_path=conv)
+    made = folder / "ka_annotations.csv"
+    assert made.read_text() == HEADER_ROW
+    assert res.emptied == ("ka",) and "every class examined, none present" in " ".join(res.lines())
+    led = rows_of(ledger)
+    assert led.set_index("clip_key").loc["ka", "annotation_sha256"] == \
+        hashlib.sha256(HEADER_ROW.encode()).hexdigest()
+
+
+def test_a_refused_sign_off_writes_no_empty_marks_file(ledger, conv):
+    folder = annotations(ledger, "a1", keys=["kq"], body="pulse,0.1,0.1,-1\n")
+    with pytest.raises(SignOffRefused, match="machine-seeded"):
+        sign_off(ledger, "a1", ["ka", "kq"], schema=SCHEMA, annotators=ROSTER, queue_keys=QUEUE,
                  assigned=QUEUE, annotator_dir=folder, clip_rate=lambda _k: FS,
                  duplicate_warn_ms=5.0, convention_version="v1", convention_path=conv)
-    assert not ledger.exists()
+    assert not (folder / "ka_annotations.csv").exists() and not ledger.exists()
 
 
 @pytest.mark.parametrize("body, why", [("pulse,0.1,0.1,-1\n", "machine-seeded"),
@@ -762,3 +779,241 @@ def test_a_refused_replace_leaves_no_temporary_file(tmp_path, monkeypatch):
     with pytest.raises(PermissionError, match="in use"):
         _io.atomic_text("x\n", tmp_path / "decisions.csv")
     assert list(tmp_path.iterdir()) == []
+
+
+# ------------------------------------------------------ sign-off: the marks it vouches for
+
+def _sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_a_row_records_the_sha256_of_the_marks_it_signed(ledger, conv):
+    folder = annotations(ledger, "a1", keys=["kq"], body="pulse,0.1,0.1,0\n")
+    sign(ledger, conv, ["kq"])
+    led = rows_of(ledger)
+    assert list(led.columns) == list(REVIEW_COLUMNS)
+    assert led["annotation_sha256"].iloc[0] == _sha(folder / "kq_annotations.csv")
+    assert signed_state(led, folder, "kq", "a1") == CURRENT
+    assert signed_state(led, folder, "kq", "a2") is None
+
+
+def test_an_edit_after_sign_off_reads_as_changed_and_signing_again_replaces_the_row(ledger, conv):
+    folder = annotations(ledger, "a1", keys=["kq", "ka"])
+    sign(ledger, conv, ["kq", "ka"])
+    f = folder / "kq_annotations.csv"
+    f.write_text(HEADER_ROW + "pulse,0.2,0.2,0\n")
+    assert signed_state(rows_of(ledger), folder, "kq", "a1") == CHANGED
+    assert signed_state(rows_of(ledger), folder, "ka", "a1") == CURRENT
+    res = sign(ledger, conv, ["kq"])
+    assert res.resigned == ("kq",) and "changed since their sign-off" in " ".join(res.lines())
+    led = rows_of(ledger)
+    assert sorted(led["clip_key"]) == ["ka", "kq"]
+    assert led.set_index("clip_key").loc["kq", "annotation_sha256"] == _sha(f)
+    assert signed_state(led, folder, "kq", "a1") == CURRENT
+
+
+def test_a_deleted_marks_file_reads_as_changed(ledger, conv):
+    folder = annotations(ledger, "a1", keys=["kq"])
+    sign(ledger, conv, ["kq"])
+    (folder / "kq_annotations.csv").unlink()
+    assert signed_state(rows_of(ledger), folder, "kq", "a1") == CHANGED
+
+
+def test_signing_unchanged_marks_again_for_more_classes_replaces_the_row(ledger, conv):
+    annotations(ledger, "a1", keys=["kq"])
+    sign(ledger, conv, ["kq"], classes="pulse")
+    with pytest.raises(SignOffRefused, match="these very marks and classes"):
+        sign(ledger, conv, ["kq"], classes="pulse")
+    res = sign(ledger, conv, ["kq"], classes="pulse,sine")
+    assert res.resigned == ("kq",)
+    assert rows_of(ledger)["classes"].tolist() == ["pulse|sine"]
+
+
+def test_a_ledger_without_the_hash_column_reads_as_unverified_and_gains_it(ledger, conv):
+    ledger.parent.mkdir(parents=True)
+    old = [c for c in REVIEW_COLUMNS if c != "annotation_sha256"]
+    write_ledger(ledger, [row(clip_key="kz", convention_sha256=_sha(conv))], columns=old)
+    folder = annotations(ledger, "a1", keys=["kz", "kq"])
+    led = rows_of(ledger)
+    assert led["annotation_sha256"].tolist() == [""]
+    assert signed_state(led, folder, "kz", "a1") == UNVERIFIED
+    sign(ledger, conv, ["kq"])
+    header = ledger.read_text().splitlines()[0].split(",")
+    assert header == list(REVIEW_COLUMNS)
+    after = rows_of(ledger).set_index("clip_key")
+    assert after.loc["kz", "annotation_sha256"] == "" and len(after.loc["kq", "annotation_sha256"])
+    res = sign(ledger, conv, ["kz"])                  # an unverified row may be signed again
+    assert res.resigned == ("kz",)
+    assert signed_state(rows_of(ledger), folder, "kz", "a1") == CURRENT
+
+
+@pytest.mark.parametrize("sha", ["x" * 64, "A" * 64, "0" * 63])
+def test_an_annotation_sha_that_is_not_64_lowercase_hex_is_refused(tmp_path, sha):
+    p = write_ledger(tmp_path / REVIEW_LEDGER, [row(annotation_sha256=sha)])
+    with pytest.raises(ValueError, match="annotation_sha256"):
+        read_ledger(p, SCHEMA, ROSTER)
+
+
+@pytest.mark.parametrize("body, samples, why", [
+    ("pulse,0.00005,0.00005,0\n", None, "not on the sample grid"),
+    ("sine,0.10005,0.2,0\n", None, "not on the sample grid"),
+    ("pulse,1.0,1.0,0\n", FS, "outside the clip"),
+    ("sine,0.5,1.5,0\n", FS, "runs outside the clip"),
+])
+def test_a_mark_off_the_grid_or_outside_the_clip_is_refused(ledger, conv, body, samples, why):
+    annotations(ledger, "a1", keys=["kq"], body=body)
+    kw = {} if samples is None else {"clip_samples": lambda _k: samples}
+    with pytest.raises(SignOffRefused, match=f"cannot be read as an annotation.*{why}"):
+        sign(ledger, conv, ["kq"], **kw)
+    assert not ledger.exists()
+
+
+def test_a_mark_on_the_last_sample_signs_off(ledger, conv):
+    annotations(ledger, "a1", keys=["kq"], body=f"pulse,{(FS - 1) / FS},{(FS - 1) / FS},0\n"
+                                                "sine,0.0,1.0,0\n")
+    sign(ledger, conv, ["kq"], clip_samples=lambda _k: FS)
+
+
+def test_the_marks_file_stays_locked_from_its_check_to_the_ledger_write(ledger, conv,
+                                                                        monkeypatch):
+    from drosomark.protocol import ledger as lg
+    from drosomark.protocol import marks as mk
+    folder = annotations(ledger, "a1", keys=["kq"])
+    f = folder / "kq_annotations.csv"
+    checked = f.read_bytes()
+    real = lg.read_ledger
+    other = {}
+
+    def edit_meanwhile(*a, **kw):
+        m = mk.Marks(fs=FS, schema=SCHEMA, n_channels=2, points={"pulse": [(500, 0)]})
+        t = threading.Thread(target=lambda: other.setdefault("fp", mk.write_marks(m, f)))
+        t.start()
+        t.join(timeout=0.5)
+        other["blocked"] = t.is_alive()
+        other["thread"] = t
+        return real(*a, **kw)
+
+    monkeypatch.setattr(lg, "read_ledger", edit_meanwhile)
+    sign(ledger, conv, ["kq"])
+    other["thread"].join(timeout=10)
+    assert other["blocked"], "another writer changed the marks between the check and the row"
+    led = real(ledger, SCHEMA, ROSTER)
+    assert led["annotation_sha256"].iloc[0] == hashlib.sha256(checked).hexdigest()
+    assert signed_state(led, folder, "kq", "a1") == CHANGED
+
+
+# ------------------------------------------------------------------ the audio and the lock
+
+def _direct(ledger, conv, keys, folder, **kw):
+    args = dict(schema=SCHEMA, annotators=ROSTER, queue_keys=keys, assigned=keys,
+                annotator_dir=folder, clip_rate=lambda _k: FS, duplicate_warn_ms=5.0,
+                convention_version="v1", convention_path=conv, utc=WHEN)
+    args.update(kw)
+    return sign_off(ledger, "a1", keys, **args)
+
+
+def test_a_sign_off_records_the_audio_its_marks_were_made_on(ledger, conv):
+    annotations(ledger, "a1", keys=["kq"])
+    sign(ledger, conv, ["kq"], clip_samples=lambda _k: 2 * FS,
+         clip_sha256=lambda _k: "ab" * 32)
+    r = rows_of(ledger).iloc[0]
+    assert (r["clip_sha256"], r["samplerate"], r["n_samples"]) == ("ab" * 32, str(FS),
+                                                                   str(2 * FS))
+
+
+@pytest.mark.parametrize("col, cell", [("clip_sha256", "xyz"), ("samplerate", "0"),
+                                       ("n_samples", "1.5")])
+def test_a_ledger_with_a_bad_audio_cell_is_refused(tmp_path, col, cell):
+    p = write_ledger(tmp_path / REVIEW_LEDGER, [row(**{col: cell})])
+    with pytest.raises(ValueError, match=col):
+        read_ledger(p, SCHEMA, ROSTER)
+
+
+def test_a_clip_with_no_marks_file_and_no_known_rate_is_refused(ledger, conv):
+    folder = ledger.parent / "a1"
+    with pytest.raises(SignOffRefused, match="no sample rate is known for clip kn"):
+        _direct(ledger, conv, ["kn"], folder, clip_rate={})
+    assert not ledger.exists() and not (folder / "kn_annotations.csv").exists()
+
+
+def test_a_marks_file_other_than_the_one_shown_is_refused(ledger, conv):
+    folder = annotations(ledger, "a1", keys=["kq"])
+    shown = mk_sha(folder / "kq_annotations.csv")
+    (folder / "kq_annotations.csv").write_text(HEADER_ROW + "pulse,0.1,0.1,0\n",
+                                               encoding="utf-8")
+    with pytest.raises(SignOffRefused, match="other than the one shown"):
+        _direct(ledger, conv, ["kq"], folder, expected_sha256={"kq": shown})
+    assert not ledger.exists()
+    with pytest.raises(SignOffRefused, match="other than the one shown"):
+        _direct(ledger, conv, ["kn"], folder, expected_sha256={"kn": shown})
+    assert not (folder / "kn_annotations.csv").exists()
+    _direct(ledger, conv, ["kq"], folder,
+            expected_sha256={"kq": mk_sha(folder / "kq_annotations.csv")})
+    _direct(ledger, conv, ["kn"], folder, expected_sha256={"kn": None})
+    assert (folder / "kn_annotations.csv").is_file()
+
+
+def mk_sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_a_failed_ledger_write_removes_the_empty_marks_files_it_wrote(ledger, conv, monkeypatch):
+    from drosomark.protocol import ledger as lg
+    folder = ledger.parent / "a1"
+
+    def boom(*a, **kw):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(lg, "atomic_csv", boom)
+    with pytest.raises(OSError, match="disk full"):
+        _direct(ledger, conv, ["kn", "ko"], folder)
+    assert not ledger.exists()
+    assert not [f for f in folder.glob("*_annotations.csv")]
+
+
+def test_a_refused_sign_off_message_reads_as_sentences(ledger, conv):
+    annotations(ledger, "a1", keys=["kq"], body="pulse,0.1,0.2,0\n")
+    with pytest.raises(SignOffRefused) as e:
+        sign(ledger, conv, ["kq"])
+    assert ". Nothing was written." in str(e.value) and ".. " not in str(e.value)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="RLIMIT_NOFILE is POSIX")
+def test_signing_off_many_clips_holds_few_files_open(ledger, conv):
+    import resource
+    keys = [f"k{i:03d}" for i in range(300)]
+    folder = annotations(ledger, "a1", keys=keys)
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    n_open = len(os.listdir("/dev/fd"))
+    resource.setrlimit(resource.RLIMIT_NOFILE, (n_open + 40, hard))
+    try:
+        res = _direct(ledger, conv, keys, folder)
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    assert len(res.rows) == 300
+
+
+def test_a_sign_off_refused_after_the_file_checks_writes_no_empty_marks_file(ledger, conv):
+    folder = annotations(ledger, "a1", keys=["kq"])
+    kw = dict(queue_keys=["kq", "kb"], assigned=["kq", "kb"])
+    _direct(ledger, conv, ["kq"], folder, **kw)
+    with pytest.raises(SignOffRefused, match="already carry a sign-off"):
+        _direct(ledger, conv, ["kq", "kb"], folder, **kw)
+    assert not (folder / "kb_annotations.csv").exists()
+
+
+def test_the_row_hash_is_of_the_bytes_checked_even_when_an_unlocked_edit_lands_meanwhile(
+        ledger, conv, monkeypatch):
+    from drosomark.protocol import ledger as lg
+    folder = annotations(ledger, "a1", keys=["kq"])
+    f = folder / "kq_annotations.csv"
+    checked = f.read_bytes()
+    real = lg.read_ledger
+
+    def edit_meanwhile(*a, **kw):
+        f.write_bytes(checked + b"pulse,0.2,0.2,0\n")      # a hand edit takes no lock
+        return real(*a, **kw)
+
+    monkeypatch.setattr(lg, "read_ledger", edit_meanwhile)
+    sign(ledger, conv, ["kq"])
+    assert rows_of(ledger)["annotation_sha256"].iloc[0] == hashlib.sha256(checked).hexdigest()
