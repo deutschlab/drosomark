@@ -113,9 +113,9 @@ def _assign_sparse(shape: tuple[int, int], r: np.ndarray, c: np.ndarray,
                    gain: np.ndarray) -> list[tuple[int, int]]:
     """`_assign` on the allowed pairs `(r, c)` alone.
 
-    Each side gets one stand-in per mark, so a full matching always exists: a mark left unpaired
-    is matched to its own stand-in at a cost above any sum of gains, and the stand-ins of paired
-    marks are matched to each other along the mirror of a real pair at no cost.
+    Each side gets one stand-in per mark, so a full matching always exists. A mark left unpaired is
+    matched to its own stand-in at a cost above any sum of gains. The stand-ins of paired marks are
+    matched to each other along the mirror of a real pair at no cost.
     """
     n, m = shape
     if len(r) == 0:
@@ -355,11 +355,12 @@ def cluster_bootstrap(per_clip: pd.DataFrame, by: str, n_boot: int, seed: int,
                       conf: float) -> pd.DataFrame:
     """Percentile intervals for each class's ratios of summed counts, resampling whole clusters.
 
-    `by` names the column of `per_clip` holding each clip's cluster (its recording or group);
-    a blank cluster is refused. Each replicate draws as many clusters as there are, with
-    replacement, sums the counts of their clips and takes the ratios, as `totals` does; a
-    replicate whose denominator is 0 is left out of that ratio's interval. One row per class
-    and score: the value, `lo` and `hi`, `n_clusters` and `n_boot` (the replicates used).
+    `by` names the column of `per_clip` holding each clip's cluster (its recording or group); a
+    blank cluster is refused. Each replicate draws as many clusters as there are, with replacement,
+    sums the counts of their clips and takes the ratios, as `totals` does. A replicate whose
+    denominator is 0 is left out of that ratio's interval. Returns one row per class and score: the
+    value, `lo` and `hi`, `n_clusters` and `n_boot` (the replicates used).
+
     Descriptive only with few clusters: a percentile interval undercovers below about ten.
     """
     if by not in per_clip.columns:

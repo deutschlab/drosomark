@@ -41,9 +41,10 @@ def band_pass(x: np.ndarray, fs: int, d: Display) -> np.ndarray:
     """The whole clip through the zero-phase Butterworth band-pass of `d`, every channel at once.
 
     Zero phase, so a peak keeps its sample. The whole clip is filtered, never one view, so a view
-    edge is never a filter edge. The clip's ends are padded by even reflection, by at most n - 1
-    samples on a clip shorter than the padding. The padding shortens the filter's start-up at
-    each end but does not remove it, so the first and last settling time are shaded in the view.
+    edge is never a filter edge. The clip's ends are padded by even reflection (at most n - 1
+    samples when the clip is shorter than the padding). The padding shortens the filter's start-up
+    at each end but does not remove it, so the first and last settling time are shaded in the
+    view.
     A clip shorter than twice the settling time warns: start-up reaches across most of it.
     """
     fs = check_rate(fs, d.fs, "band_pass")
@@ -190,12 +191,12 @@ def clarity_null(n_samples: int, fs: int, band_hz: tuple[float, float] | None,
                  quantile: float = 0.5) -> float:
     """The clarity that Gaussian noise alone stays under at `quantile` in a view of `n_samples`.
 
-    On a raw trace every sample is independent: (2 Phi(u) - 1)^n = quantile. A band-passed trace
-    is continuous, and its largest |x| is set by how often it rises over u. Two counts bound it:
-    crossings of +-u at twice the band's rms frequency (Rice), and rises of its envelope, which
-    |x| never exceeds, at sqrt(2 pi) u times the band's spread about its centre. The smaller u
-    is used: Rice fits a wide band, the envelope a narrow one. Clarity grows with the view
-    width, so a reading is compared with this rather than with a fixed number.
+    On a raw trace every sample is independent, so (2 Phi(u) - 1)^n = quantile. A band-passed
+    trace is continuous, and its largest |x| is set by how often it rises over u. Two counts bound
+    it: crossings of +-u at twice the band's rms frequency (Rice), and rises of its envelope,
+    which |x| never exceeds, at sqrt(2 pi) u times the band's spread about its centre. The smaller
+    u is used: Rice fits a wide band, the envelope a narrow one. Clarity grows with the view
+    width, so a reading is compared with this value, not with a fixed number.
     """
     fs = whole_rate(fs, "clarity_null")
     q = math.log(float(quantile))
@@ -243,15 +244,15 @@ def clarity_tail(x: np.ndarray, noise: np.ndarray, frac: float) -> list[np.ndarr
 def own_clarity_null(tail: np.ndarray, n_total: int, n_samples: int, fs: int,
                      band_hz: tuple[float, float] | None, quantile: float = 0.5,
                      min_count: int = 20) -> float:
-    """The clarity a view of `n_samples` of this channel's own noise stays under at `quantile`:
-    the point of the channel's |x| / sigma over the whole clip that the Gaussian `clarity_null`
-    sits at, quantile^(1/n) with n the view's independent samples.
+    """The clarity that a view of `n_samples` of this channel's own noise stays under at `quantile`.
 
-    A steady line in the band squeezes that distribution, so the channel's noise alone reads
-    under the Gaussian figure. Song lifts its top, so the value never goes above the Gaussian
-    figure. That figure is also returned when fewer than `min_count` samples of the clip lie
-    above the point, as in a view of most of the clip, where the clip cannot tell its noise from
-    the view's own peak, or when `tail` is too short to reach it.
+    It is the quantile^(1/n) point of the channel's |x| / sigma over the whole clip, with n the
+    view's independent samples. The Gaussian `clarity_null` sits at the same point of Gaussian
+    noise. A steady line in the band squeezes the channel's distribution, so its noise alone reads
+    under the Gaussian figure. Song lifts its top, so the value is never above the Gaussian
+    figure. The Gaussian figure is also returned when fewer than `min_count` samples of the clip
+    lie above the point (as in a view of most of the clip, where the clip cannot tell its noise
+    from the view's own peak), or when `tail` is too short to reach it.
     """
     gauss = clarity_null(n_samples, fs, band_hz, quantile)
     n = _independent(n_samples, fs, band_hz, quantile)

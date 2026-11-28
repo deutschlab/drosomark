@@ -10,20 +10,22 @@ Inside the project folder::
     review/accepted/<clip_key>_annotations.csv   the marks a decision wrote
     review/review_tool.log                  the tool-version log
 
-An accept writes the marks on screen, a reject a file with just its header (a negative example),
-and uncertain no file. Every write holds the file's lock, reads the whole file, changes it and
-replaces it atomically, so two tabs or two people never lose each other's rows. Rows are removed
-in three places only: reopening a clip removes every decision row of the clip; undo reopens the
-clip of the reviewer's own latest decision, so it too removes every row of that clip, and only
-when no other reviewer has a row there; and verdict undo removes the reviewer's own latest
-verdict. The spot-check files
+An accept writes the marks on screen, a reject a file with just its header (a negative example), and
+uncertain no file. Every write holds the file's lock, reads the whole file, changes it and replaces
+it atomically, so two tabs or two people never lose each other's rows. The spot-check files
 (`audit.csv`, `spot_order.csv`, `spot_rounds.csv`) share one lock.
 
-Each row carries stamps of what it was made against: the clip and its proposals for a decision;
-the clip, its written marks and the decision judged for a verdict. A row whose stamps differ from
-what is there now is stale and is ignored, never deleted. The live row of a clip is its latest
-row among those that match: stamps first, then the latest, so a clip returned to byte-identical
-content gets its row back.
+Rows are removed in three places only:
+
+- reopening a clip removes every decision row of the clip;
+- undo reopens the clip of the reviewer's own latest decision, so it too removes every row of that
+  clip, and only when no other reviewer has a row there;
+- verdict undo removes the reviewer's own latest verdict.
+
+Each row carries stamps of what it was made against: for a decision, the clip and its proposals; for
+a verdict, the clip, its written marks and the decision judged. A row whose stamps differ from what
+is there now is stale and is ignored, never deleted. The live row of a clip is its latest row among
+those whose stamps match, so a clip returned to byte-identical content gets its row back.
 """
 from __future__ import annotations
 
@@ -297,14 +299,14 @@ def record_decision(paths: ReviewPaths, schema: LabelSchema, clip_key: str, deci
                     point_window: int = 0) -> dict[str, str]:
     """Write a clip's marks and then its decision row, under the ledger's lock.
 
-    `seen_id` is the id of the clip's last row the screen read ("" for none); when the ledger
-    holds a different one, DecisionConflict is raised and nothing is written. None skips that
-    check. `stamps` holds the clip and proposals stamps, `fields` every other column. With
-    `proposals`, an accept's marks file gets an `origin` column saying, per mark, whether it is
-    `proposed`, `moved` or `added` (`editing.mark_origins`, with `tol` and `point_window` in
-    samples). The row
-    records the marks' stamp and the detector record's stamp, so a crash between the two writes
-    leaves marks no row vouches for, which the export and the spot-check refuse.
+    `seen_id` is the id of the clip's last row the screen read ("" for none). When the ledger holds
+    a different one, DecisionConflict is raised and nothing is written; None skips that check.
+    `stamps` holds the clip and proposals stamps, `fields` every other column. With `proposals`, an
+    accept's marks file gets an `origin` column saying, per mark, whether it is `proposed`, `moved`
+    or `added` (`editing.mark_origins`, with `tol` and `point_window` in samples).
+
+    The row records the marks' stamp and the detector record's stamp, so a crash between the two
+    writes leaves marks no row vouches for, which the export and the spot-check refuse.
     """
     check_decision_marks(decision, marks)
     paths.make()
@@ -365,13 +367,13 @@ def last_own_id(df: pd.DataFrame | None, reviewer: str, id_column: str = "decisi
 
 def undo_last_decision(paths: ReviewPaths, reviewer: str, seen_id: str | None = None,
                        before: Callable[[str], None] | None = None) -> str | None:
-    """Reopen the clip of `reviewer`'s last decision: every decision row of that clip and its
-    marks are removed, as `reopen` does. Its key, or None when they have none.
+    """Reopen the clip of `reviewer`'s last decision, removing every decision row of that clip and
+    its marks as `reopen` does. Returns its key, or None when they have none.
 
     Refused with DecisionConflict, with nothing removed: `seen_id` given and not the id of the
     reviewer's last row (the screen is stale); the clip decided again since by anyone; and a clip
-    that also holds another reviewer's decision, whose rows undo never removes. `before(key)`
-    runs under the lock just before the clip's rows and marks are removed.
+    that also holds another reviewer's decision, whose rows undo never removes. `before(key)` runs
+    under the lock just before the clip's rows and marks are removed.
     """
     with file_lock(paths.decisions):
         df = read_log(paths.decisions, DECISION_COLUMNS)
@@ -434,14 +436,18 @@ def record_verdict(paths: ReviewPaths, clip_key: str, verdict: str, *,
 
 def undo_last_verdict(paths: ReviewPaths, reviewer: str, seen_id: str | None = None,
                       before: Callable[[Mapping[str, str]], None] | None = None) -> str | None:
-    """Remove `reviewer`'s last verdict row; its clip key, or None when they have none.
+    """Remove `reviewer`'s last verdict row; return its clip key, or None when they have none.
 
-    Refused with DecisionConflict, with nothing removed: `seen_id` given and not the id of that
-    row; a verdict other than Good, since taking back a verdict that counts as wrong could only
-    make the result less cautious; the clip decided again or reopened since the decision the
-    verdict judged; and a verdict from an earlier spot-check round of its stratum. `before(row)`
-    runs under the lock just before the row is removed, and may refuse too. Other reviewers' rows
-    are never removed.
+    Refused with DecisionConflict, with nothing removed:
+
+    - `seen_id` given and not the id of that row;
+    - a verdict other than Good, since taking back a verdict that counts as wrong could only make
+      the result less cautious;
+    - the clip decided again or reopened since the decision the verdict judged;
+    - a verdict from an earlier spot-check round of its stratum.
+
+    `before(row)` runs under the lock just before the row is removed, and may refuse too. Other
+    reviewers' rows are never removed.
     """
     with spot_lock(paths):
         df = read_log(paths.audit, _AUDIT_REQUIRED)
@@ -473,7 +479,7 @@ def undo_last_verdict(paths: ReviewPaths, reviewer: str, seen_id: str | None = N
 
 
 def round_number(cell: object) -> int:
-    """A `round` cell as a whole number; blank (a log written before rounds) is round 1."""
+    """A `round` cell as a whole number; a blank cell is round 1."""
     text = "" if cell is None else str(cell).strip()
     if not text or text == "nan":
         return FIRST_ROUND

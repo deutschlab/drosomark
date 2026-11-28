@@ -4,7 +4,7 @@ from importlib.metadata import PackageNotFoundError, version
 
 
 def _version() -> str:
-    """The installed version; in a source tree that is not installed, the one in pyproject.toml."""
+    """The installed version, or the one in pyproject.toml in an uninstalled source tree."""
     try:
         return version("drosomark")
     except PackageNotFoundError:

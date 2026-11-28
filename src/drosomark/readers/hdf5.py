@@ -1,10 +1,9 @@
-"""HDF5 clips, through `h5py`, an optional dependency: run
+"""HDF5 clips, read with `h5py`. h5py is optional: install it with
 `python -m pip install ".[app,hdf5]"` in the drosomark folder.
 
-The samples are the dataset named `dataset`, shaped `(samples, channels)`. The sample rate is
-`fs` when the reader is given one; otherwise `rate_key` is looked up as an attribute of the
-dataset, an attribute of the file, and a scalar dataset of the file. Where it is found more than
-once, every value must agree.
+The samples are the dataset named `dataset`, shaped `(samples, channels)`. The sample rate is the
+reader's `fs` when it has one. Otherwise `rate_key` is looked up as an attribute of the dataset,
+an attribute of the file and a scalar dataset of the file, and every value found must agree.
 """
 from __future__ import annotations
 

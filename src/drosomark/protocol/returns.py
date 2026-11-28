@@ -1,18 +1,18 @@
 """Package what an annotator sends back into one zip, and collect such zips into a project.
 
-The zip holds the annotator's folder as `annotations/<annotator>/...` and only their own ledger
-rows as `reviewed_<annotator>.csv`, so returns merge without one replacing another and without
-shared rows appearing twice.
+The zip holds the annotator's folder as `annotations/<annotator>/...` and only their own ledger rows
+as `reviewed_<annotator>.csv`, so returns merge without one replacing another and without shared
+rows appearing twice.
 
 `collect_return` takes one zip into a project. It writes the marks only when the zip is newer than
 the last return collected from that annotator, which `annotations/collected.csv` records with the
-zip's sha256, and it merges the ledger rows keeping the newer row of each clip. So an older zip
-that arrives late never rolls back newer work. The pack time in a zip's name has microseconds and,
-when that name is taken, a counter, so two packs never share a name.
+zip's sha256. It merges the ledger rows, keeping the newer row of each clip. So an older zip that
+arrives late never rolls back newer work. The pack time in a zip's name has microseconds, and a
+counter when that name is taken, so two packs never share a name.
 
-`make_handout` copies only what one annotator needs to mark a project: the clips, the settings,
-the convention, the queue, the project's reader modules, its notes, and their own marks and
-ledger rows. Nothing else is copied, so no one marks with another's work or the answers in view.
+`make_handout` copies only what one annotator needs to mark a project: the clips, the settings, the
+convention, the queue, the project's reader modules, its notes, and their own marks and ledger rows.
+Nothing else is copied, so no one marks with another's work or the answers in view.
 """
 from __future__ import annotations
 
@@ -216,16 +216,16 @@ def collect_return(archive: str | Path, project: str | Path, cfg: Config) -> Col
 
     Only the annotator named in the zip's file name is taken: a member outside their folder, or a
     ledger row of anyone else, refuses the whole zip. The marks are written only when the zip is
-    newer than the last return collected from that annotator. Each ledger row is added, or
-    replaces the project's row for the same clip and annotator when its `reviewed_utc` is later.
-    The ledger is checked as `read_ledger` checks it before it is written. The annotator folder's
-    lock (`folder_lock`) and the ledger's lock are held throughout, in the order `sign_off` takes
-    them, so no marks file is written while the app or a sign-off holds it.
-    Afterwards the annotator's signed-off clips whose marks differ from their row, or whose
-    row records no hash, are listed in the result. Refused, with nothing written: a file name not
-    as `drosomark pack` writes it, two members that differ only in case, a file in the project
-    whose name differs from a member's only in case, and a zip with the same pack time as one
-    collected before but other content.
+    newer than the last return collected from that annotator. Each ledger row is added, or replaces
+    the project's row for the same clip and annotator when its `reviewed_utc` is later. The ledger
+    is checked as `read_ledger` checks it before it is written. The annotator folder's lock
+    (`folder_lock`) and the ledger's lock are held throughout, in the order `sign_off` takes them,
+    so no marks file is written while the app or a sign-off holds it. The result lists the
+    annotator's signed-off clips whose marks differ from their row, or whose row records no hash.
+
+    Refused, with nothing written: a file name not as `drosomark pack` writes it, two members that
+    differ only in case, a file in the project whose name differs from a member's only in case, and
+    a zip with the same pack time as one collected before but other content.
     """
     archive, project = Path(archive), Path(project)
     m = _ARCHIVE.match(archive.name)
@@ -404,11 +404,13 @@ def make_handout(project: str | Path, annotator: str, out: str | Path, cfg: Conf
 
     Copied: the clip files in `clips/` and their readers' sidecars, the settings file, the
     convention, the queue and its record, the project's reader modules named in `readers`,
-    `README.txt` and `PRACTICE.txt`, the annotator's own `annotations/<annotator>/` folder
-    (lock files left out) and their own ledger rows. Anything else (other annotators' work, a
-    gold export, a practice set's answers, returns) is not. All or nothing: a refused or failed
-    copy leaves `out` as it was. Refused: an `out` that is not empty or lies inside the project, a
-    review project, and a settings file, convention or clip outside the project.
+    `README.txt` and `PRACTICE.txt`, the annotator's own `annotations/<annotator>/` folder (lock
+    files left out) and their own ledger rows. Nothing else is copied: not other annotators' work, a
+    gold export, a practice set's answers or returns.
+
+    All or nothing: a refused or failed copy leaves `out` as it was. Refused: an `out` that is not
+    empty or lies inside the project, a review project, and a settings file, convention or clip
+    outside the project.
     """
     annotator = check_annotator_id(annotator)
     project, out = Path(project).resolve(), Path(out).expanduser().absolute()

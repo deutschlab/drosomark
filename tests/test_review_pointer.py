@@ -50,7 +50,7 @@ def test_a_steady_tone_alone_is_never_shaded():
 
 @pytest.mark.parametrize("seed", range(10))
 def test_an_unmarked_event_is_found_where_it_is(seed):
-    """12 dB over the steady tone. PREDICTED: one stretch, each edge within 30 ms of 1.0-1.6 s."""
+    """12 dB over the steady tone. Expected: one stretch, each edge within 30 ms of 1.0-1.6 s."""
     t, x = _clip(seed=seed)
     got = unmarked_stretches(_with_event(t, x, 1.0, 1.6), FS, [], [], CFG)
     assert len(got) == 1, got
@@ -162,7 +162,7 @@ def _env(x):
 
 
 def test_prominence_tracks_amplitude_and_separates_a_click_from_empty_time():
-    """PREDICTED: a mark on the click reads far above one on empty noise, and doubling the click
+    """Expected: a mark on the click reads far above one on empty noise, and doubling the click
     about doubles the reading. A frequency reading would fail the second half."""
     got = {}
     for amp in (0.1, 0.2):

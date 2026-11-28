@@ -20,9 +20,11 @@ __all__ = ["audio_reference", "clip_audio", "wav_bytes"]
 
 
 def audio_reference(x: np.ndarray, fs: int, budget_s: float) -> np.ndarray:
-    """Per channel, the level each channel's gain maps to the headroom level: the quantile
-    `1 - budget_s * fs / n` of |x| over the whole clip, clamped to [0, 1], so about `budget_s`
-    seconds of the channel lie above it. Where that is 0, the channel's peak is used instead.
+    """Per channel, the level that the channel's gain maps to the headroom level.
+
+    It is the quantile `1 - budget_s * fs / n` of |x| over the whole clip, with the quantile
+    clamped to [0, 1], so about `budget_s` seconds of the channel lie above it. Where that level
+    is 0, the channel's peak is used instead.
     """
     fs = whole_rate(fs, "audio_reference")
     a = np.abs(np.asarray(x, dtype=np.float64))
@@ -64,12 +66,12 @@ def wav_bytes(w: np.ndarray, fs: int, ref: float, headroom: float, fade_len: int
 
 def clip_audio(x: np.ndarray, fs: int, d: Display, channel: int, a: int, b: int,
                ref: float | None = None) -> bytes:
-    """Samples [a, b) of one channel as WAV bytes at `d.audio_rate`, at that channel's whole-clip
-    gain and with the fades of `d`.
+    """Samples [a, b) of one channel as WAV bytes at `d.audio_rate`, with that channel's
+    whole-clip gain and the fades of `d`.
 
-    `ref` is the channel's entry of `audio_reference(x, fs, d.audio_clip_budget_s)`; compute it
+    `ref` is the channel's entry of `audio_reference(x, fs, d.audio_clip_budget_s)`. Compute it
     once per clip and pass it, or leave it None to compute it here. A clip faster than
-    `d.audio_rate` is resampled to that rate, so its pitch is kept.
+    `d.audio_rate` is resampled to that rate, which keeps its pitch.
     """
     fs = check_rate(fs, d.fs, "clip_audio")
     if np.ndim(x) != 2:

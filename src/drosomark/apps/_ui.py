@@ -152,8 +152,8 @@ def state(key: str, default):
 
 
 def set_state(key: str, value) -> None:
-    """A button callback. Callbacks run before the page is drawn, so they may set a widget's
-    state."""
+    """Set `st.session_state[key]` from a button callback. Callbacks run before the page is drawn,
+    so they may set a widget's state."""
     st.session_state[key] = value
 
 
@@ -525,10 +525,12 @@ def columns_budget(cfg, d: Display) -> int:
 
 def click_layer(name: str, lo: int, hi: int, fs: int, xs: alt.Scale,
                 yr: tuple[float, float]) -> alt.Chart:
-    """Transparent columns over a panel, one per sample of [lo, hi), each holding its sample
-    index `n` and spanning (n - 0.5) / fs to (n + 0.5) / fs, as `click_columns` lays them out,
-    so a click lands on the sample under it. The browser makes the columns, so none is sent.
-    The selection toggles, so two clicks merged into one event both arrive."""
+    """Transparent click columns over a panel, one per sample of [lo, hi).
+
+    Each holds its sample index `n` and spans (n - 0.5) / fs to (n + 0.5) / fs, as
+    `click_columns` lays them out, so a click lands on the sample under it. The browser makes the
+    columns, so none is sent. The selection toggles, so two clicks merged into one event both
+    arrive."""
     pick = alt.selection_point(name=name, fields=["n"], on="click", clear=False, toggle="true")
     return alt.Chart(alt.sequence(int(lo), int(hi), as_="n")).transform_calculate(
         t=f"(datum.n - 0.5) / {int(fs)}", t2=f"(datum.n + 0.5) / {int(fs)}").mark_rect(

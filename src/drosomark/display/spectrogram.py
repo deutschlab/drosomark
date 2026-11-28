@@ -30,8 +30,8 @@ def clip_spectrogram(xc: np.ndarray, fs: int,
     The values are those of `scipy.signal.spectrogram` with a Hann window, no detrending and
     one-sided power spectral density scaling. Columns are transformed a chunk at a time and only
     the panel's rows are kept, so memory does not grow with the rate. Times are window centres, as
-    scipy gives them: the periodic Hann window over samples s to s + nperseg - 1 peaks at, and is
-    centred on, sample s + nperseg / 2. The panel starts and ends half a window inside the clip.
+    scipy gives them. The periodic Hann window over samples s to s + nperseg - 1 peaks at sample
+    s + nperseg / 2, which is its centre. The panel starts and ends half a window inside the clip.
     """
     fs = check_rate(fs, panel.fs, "clip_spectrogram")
     xc = np.asarray(xc, dtype=np.float64)
@@ -64,7 +64,7 @@ def clip_spectrogram(xc: np.ndarray, fs: int,
 
 def colour_limits(db: np.ndarray, span_db: float, below_median_db: float) -> tuple[float, float]:
     """(bottom, top) of a colour scale `span_db` wide whose bottom sits `below_median_db` under the
-    median of `db`. Fixed relative to each clip's own median, so a shade means the same dB above
+    median of `db`. The scale follows each clip's own median, so a shade means the same dB above
     that clip's floor on every clip."""
     floor = float(np.median(db)) - float(below_median_db)
     return floor, floor + float(span_db)

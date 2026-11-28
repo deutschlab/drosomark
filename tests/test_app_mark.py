@@ -368,7 +368,7 @@ def test_undo_reverses_only_this_clips_last_change(tmp_path):
 
 
 def _failing_writes(monkeypatch) -> None:
-    """Every atomic write fails at its rename, as a folder that cannot be written makes it on
+    """Every atomic write fails at its rename, as it does in a folder that cannot be written, on
     any system. A folder's permission bits do not stop a write on Windows."""
     from drosomark import _io
 

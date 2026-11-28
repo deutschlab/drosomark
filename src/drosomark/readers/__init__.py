@@ -5,8 +5,8 @@ Built in: `.npz`, `.npy` (rate from a JSON sidecar), `.wav`, `.h5` / `.hdf5` (ne
 Samples keep their stored units; only WAV integers are scaled to full scale 1.0.
 
 Add a format with `register_reader(".dat", fn)`, where `fn(path) -> (data, fs)` gets the same
-checks as a built-in reader. The tools import the modules listed under `readers` in the settings
-with `import_readers`, so a module that registers its reader when imported reaches them too.
+checks as a built-in reader. The tools load the modules listed under `readers` in the settings
+with `import_readers`, so a module that registers a reader when it is imported works there too.
 """
 from __future__ import annotations
 
@@ -83,7 +83,10 @@ def reader_for(path: str | Path) -> ClipReader:
 
 
 def load_clip(path: str | Path, expected_channels: int | None = None) -> Clip:
-    """`(data, fs)` from `path`, by its suffix. `expected_channels` refuses any other count."""
+    """Return `(data, fs)` from `path`, read by the reader for its suffix.
+
+    With `expected_channels`, any other channel count is refused.
+    """
     return reader_for(path).read(path, expected_channels)
 
 

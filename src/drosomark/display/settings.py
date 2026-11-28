@@ -1,13 +1,16 @@
 """Display settings resolved for one clip's sample rate.
 
 The configuration gives display settings in seconds and Hz. `resolve_display(cfg, fs)` turns them
-into sample counts for a clip at `fs`, and refuses a band-pass or panel above the Nyquist
-frequency, a panel with fewer than `MIN_BINS` bins, filter padding shorter than the band-pass
-settling time, and a length under one sample at that rate. `resolve_review(cfg, fs)` does the
-same for the review settings.
+into sample counts for a clip at `fs`. It refuses:
 
-A setting used only by one kind of class (the point band-pass and panel, the interval panel) is
-resolved only when the project has a class of that kind.
+- a band-pass or panel above the Nyquist frequency,
+- a panel with fewer than `MIN_BINS` bins,
+- filter padding shorter than the band-pass settling time,
+- a length under one sample at that rate.
+
+`resolve_review(cfg, fs)` does the same for the review settings. A setting used by only one kind
+of class (the point band-pass and panel, the interval panel) is resolved only when the project
+has a class of that kind.
 """
 from __future__ import annotations
 
@@ -77,16 +80,16 @@ class SpectrogramSettings:
 
 @dataclass(frozen=True)
 class Display:
-    """The display settings for clips sampled at `fs`. Lengths ending in `len` or `samples` are in
-    samples at `fs`, except `audio_fade_len`, which is at the playback rate `audio_rate`.
+    """The display settings for clips sampled at `fs`.
 
-    `point_band_hz`, `padlen` and `settling_s` are None when no point class and no band-passed
-    survey uses the band-pass; `point` and `interval` are None when no class of that kind exists.
-    `colour_reference` is `clip_median` or `row_floor` (see `display.spectrogram` in the
-    settings), and `row_floor_percentile` the row floor's percentile.
-    `view_max_raw` is `view_max_raw_samples` raised to the widest point class's marking span, so a
-    point mark is always placed on raw samples. `audio_rate` is `fs`, or `audio_max_rate_hz` when
-    `fs` is above it.
+    Lengths ending in `len` or `samples` are in samples at `fs`, except `audio_fade_len`, which is
+    at the playback rate `audio_rate`. `point_band_hz`, `padlen` and `settling_s` are None when
+    neither a point class nor a band-passed survey uses the band-pass. `point` and `interval` are
+    None when no class of that kind exists. `colour_reference` is `clip_median` or `row_floor`
+    (see `display.spectrogram` in the settings), and `row_floor_percentile` is the row floor's
+    percentile. `view_max_raw` is `view_max_raw_samples` raised to the widest point class's
+    marking span, so a point mark is always placed on raw samples. `audio_rate` is `fs`, or
+    `audio_max_rate_hz` when `fs` is above it.
     """
 
     fs: int
@@ -127,11 +130,11 @@ class ReviewSettings:
 
     `envelope_point_band_hz` and `envelope_interval_band_hz` are the bands of the two band-energy
     envelopes, each None when no class of that kind exists. The crest factor is read over an
-    interval mark's span less `crest_edge_trim_s` at each end, at least `crest_min_s`, or over
-    `crest_context_s` centred on the view; `crest_reading` says how the cuts and
+    interval mark's span less `crest_edge_trim_s` at each end (at least `crest_min_s`), or over
+    `crest_context_s` centred on the view. `crest_reading` says how the cuts and
     `crest_null_quantile` are used. A value held for `dropout_min_len` samples is a dropout.
     `envelope_smooth_len` is odd, so the moving average stays centred. `envelope_settling_len` is
-    the slower envelope band-pass's settling time in samples, 0 with neither band.
+    the settling time of the slower envelope band-pass in samples, or 0 when there is neither band.
     """
 
     fs: int

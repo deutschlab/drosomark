@@ -1,18 +1,17 @@
 """The sign-off ledger: one row per clip and annotator, recording a finished marking pass.
 
-An empty annotation file looks the same whether the clip was opened or not; a ledger row says
-this annotator finished these classes on this clip under this convention. Columns:
-`clip_key, annotator, classes, reviewed_utc, convention_version, convention_sha256,
-annotation_sha256, clip_sha256, samplerate, n_samples`. `classes` is `|`-joined, the convention
-columns are empty when none is configured, and extra columns are kept. `clip_sha256`,
-`samplerate` and `n_samples` describe the audio the marks were made on; they are blank when the
-caller did not give them, and read as blank when a ledger lacks them.
+An empty annotation file looks the same whether the clip was opened or not. A ledger row says this
+annotator finished these classes on this clip under this convention. Columns: `clip_key, annotator,
+classes, reviewed_utc, convention_version, convention_sha256, annotation_sha256, clip_sha256,
+samplerate, n_samples`. `classes` is `|`-joined, the convention columns are empty when none is
+configured, and extra columns are kept. `clip_sha256`, `samplerate` and `n_samples` describe the
+audio the marks were made on. They are blank when the caller did not give them, and read as blank
+when a ledger lacks them.
 
-`annotation_sha256` is the sha256 of the marks file the row vouches for, as it was checked. A
-file whose bytes differ reads as changed since its sign-off, and signing it off again
-replaces the row. A ledger without the column, or a row with it blank, is read as unverified:
-the marks it vouches for cannot be told from later edits, and the gold export refuses it until
-the clip is signed off again.
+`annotation_sha256` is the sha256 of the marks file the row vouches for, as it was checked. A file
+whose bytes differ reads as changed since its sign-off, and signing it off again replaces the row. A
+ledger without the column, or a row with it blank, reads as unverified: the marks it vouches for
+cannot be told from later edits, and the gold export refuses it until the clip is signed off again.
 """
 from __future__ import annotations
 
@@ -167,6 +166,7 @@ def _check(led: pd.DataFrame, where: str, schema: LabelSchema,
 def check_ledger_rows(led: pd.DataFrame, where: str, schema: LabelSchema,
                       annotators: Iterable[str], convention_required: bool) -> None:
     """Refuse ledger rows that `read_ledger` would refuse; `where` names them in the message.
+
     A frame without `annotation_sha256` or the audio columns gains them, blank."""
     _check(led, where, schema, _roster(annotators), convention_required)
 
@@ -277,10 +277,11 @@ def own_ledger_rows(ledger: str | Path, annotator: str) -> bytes | None:
 class SignOff:
     """What one sign-off wrote, and the counts to show the annotator afterwards.
 
-    `n_mine` and `n_assigned` count this annotator's signed and assigned clips; `n_any` the queue
-    clips with at least one sign-off; `n_double` those signed off by two or more distinct people.
-    `emptied` lists the clips that had no marks file, for which a header-only one was written;
-    `resigned` the clips whose earlier row was replaced, their marks having changed since it.
+    - `n_mine`, `n_assigned`: this annotator's signed and assigned clips.
+    - `n_any`: the queue clips with at least one sign-off.
+    - `n_double`: the queue clips signed off by two or more distinct people.
+    - `emptied`: the clips that had no marks file, for which a header-only one was written.
+    - `resigned`: the clips whose earlier row was replaced, because their marks changed since it.
     """
 
     path: Path
@@ -418,25 +419,25 @@ def sign_off(ledger: str | Path, annotator: str, clip_keys: Sequence[str], *,
     """Append one row per clip in `clip_keys` for `annotator` to `ledger`.
 
     `classes` defaults to every schema class. `clip_rate`, `clip_channels` and `clip_samples` give
-    each clip's rate, channel count and length in samples, and `clip_sha256` the sha256 of its
-    audio file, as a mapping or a function of the key. The row records the rate, length and
-    audio sha256. `expected_sha256` gives the sha256 of each marks file as the caller showed it
-    (None for no file); a clip whose file differs is refused. `sign_off_from_config` derives
-    `queue_keys` and `assigned` from the queue file.
+    each clip's rate, channel count and length in samples, and `clip_sha256` the sha256 of its audio
+    file, each as a mapping or a function of the key. The row records the rate, length and audio
+    sha256. `expected_sha256` gives the sha256 of each marks file as the caller showed it (None for
+    no file); a clip whose file differs is refused. `sign_off_from_config` derives `queue_keys` and
+    `assigned` from the queue file.
 
-    The annotator folder's lock (`folder_lock`) and the ledger's lock are held from the check to
-    the write, so the row's `annotation_sha256` is of the bytes checked. A clip with no marks file
-    gets a header-only one: every class examined, none present. It is removed again when the
-    ledger write fails. A clip this annotator signed off whose marks changed since, whose row
-    records no hash, or whose row covers fewer classes, is signed off again in place of that row.
+    The annotator folder's lock (`folder_lock`) and the ledger's lock are held from the check to the
+    write, so the row's `annotation_sha256` is of the bytes checked. A clip with no marks file gets
+    a header-only one (every class examined, none present), removed again if the ledger write fails.
+    A clip this annotator signed off is signed off again in place of its row when its marks changed
+    since, its row records no hash, or its row covers fewer classes.
 
     Raises SignOffRefused, writing nothing, for:
 
     - an invalid or unrostered annotator, or unknown classes;
     - no clip, a repeated clip, or a clip not in the queue or not assigned;
     - a clip with no known rate (or length, channel count or audio sha256 when those are given);
-    - an unreadable annotation file, a mark off the sample grid or outside the clip, two point
-      marks closer than `duplicate_warn_ms`, or a marks file other than `expected_sha256` says;
+    - an unreadable annotation file, a mark off the sample grid or outside the clip, two point marks
+      closer than `duplicate_warn_ms`, or a marks file other than `expected_sha256` says;
     - a missing, CRLF or unversioned convention, a version mismatch, or a version given with none;
     - a ledger the reader refuses;
     - a clip this annotator already signed off with these very marks for these classes, or one

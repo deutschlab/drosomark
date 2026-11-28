@@ -1,15 +1,15 @@
 """Exact one-sided bounds on an audited error rate, and the checkpoints a spot-check reads them at.
 
 A group is judged only at fixed checkpoints: with at most k wrong among its first n_k checked
-clips it is clean at checkpoint k, otherwise it goes on to the next. The guarantee is about the
-design, not a model of the clips: the clips checked are the start of a seeded uniform shuffle of
-a fixed set of N clips. If at least `tol` of those N clips are wrong, the rule calls the group
-clean with probability at most alpha over the shuffle. `false_clean_probability` computes that
-chance for independent draws at rate `tol`; drawing without replacement from N clips lowers it,
-so the binomial value bounds it for every N, and a census of all N is exact
-(`finite_clean_probability` gives the exact chance for one N). `checkpoints` places
-the checkpoints for a chosen alpha, each also at least the size at which its exact
-(Clopper-Pearson) bound falls below `tol`.
+clips it is clean at checkpoint k, otherwise it goes on to the next. The guarantee rests on the
+design, not on a model of the clips. The clips checked are the start of a seeded uniform shuffle
+of a fixed set of N clips. If at least `tol` of those N clips are wrong, the rule calls the
+group clean with probability at most alpha over the shuffle. `false_clean_probability` computes
+that chance for independent draws at rate `tol`. Drawing without replacement from N clips lowers
+it, so the binomial value bounds it for every N, and a census of all N is exact
+(`finite_clean_probability` gives the exact chance for one N). `checkpoints` places the
+checkpoints for a chosen alpha, each also at least the size at which its exact (Clopper-Pearson)
+bound falls below `tol`.
 
 Requiring every group to pass needs no correction for their number; calling one group clean
 alone is one of G tests. Each stratum is its own test, so S strata may spend up to S times the
@@ -96,7 +96,7 @@ def false_clean_probability(rungs: list[int], p: float) -> float:
     are wrong, it bounds the chance the rule calls the set clean.
 
     `rungs[k]` is the audit size of checkpoint k, which allows k wrong clips. The rule stops at
-    the first checkpoint it passes. Computed by binomial recursion over the checkpoints; a count
+    the first checkpoint it passes. Computed by binomial recursion over the checkpoints. A count
     above the last checkpoint's allowance can never pass, so only counts up to it are kept.
     """
     if not rungs or any(b <= a for a, b in zip(rungs, rungs[1:], strict=False)) or rungs[0] < 1:
@@ -119,8 +119,8 @@ def false_clean_probability(rungs: list[int], p: float) -> float:
 
 def finite_clean_probability(rungs: list[int], n_clips: int, n_wrong: int,
                              census_tol: float | None = None) -> float:
-    """The exact chance that the checkpoint rule calls a group of `n_clips` clips, `n_wrong` of
-    them wrong, clean when its order is a uniform shuffle: drawn without replacement.
+    """The exact chance that the checkpoint rule calls a group clean when `n_wrong` of its
+    `n_clips` clips are wrong and its order is a uniform shuffle (drawn without replacement).
 
     Checkpoints past `n_clips` are never reached. With `census_tol`, a group not clean at a
     checkpoint is checked in full, and the census calls it clean when `n_wrong / n_clips` is
@@ -167,12 +167,12 @@ def checkpoints(tol: float, conf: float, max_slips: int = 2, min_first: int = 1,
                 max_n: int = DEFAULT_MAX_AUDIT_SIZE) -> list[int]:
     """The audit sizes at which a group is judged: checkpoint k allows k wrong clips.
 
-    The chance of a false clean (true rate equal to `tol`) is spent evenly: by checkpoint k the
+    The chance of a false clean (true rate equal to `tol`) is spent evenly. By checkpoint k the
     rule has called such a group clean with probability at most (k + 1) / (max_slips + 1) of
     1 - conf. Each checkpoint is also at least the `audit_ladder` size for its count, so its
     exact bound is below `tol`, and the first is at least `min_first`. A higher true rate is
-    called clean less often, so 1 - conf bounds every rate at or above `tol`. Refused: `min_first`
-    below 1, and settings no checkpoint up to `max_n` can meet.
+    called clean less often, so 1 - conf bounds every rate at or above `tol`. Raises ValueError
+    when `min_first` is below 1 or no checkpoint up to `max_n` can meet the settings.
     """
     return list(_checkpoints(float(tol), float(conf), operator.index(max_slips),
                              operator.index(min_first), operator.index(max_n)))

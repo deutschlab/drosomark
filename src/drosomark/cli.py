@@ -523,9 +523,9 @@ def free_port(host: str, start: int = 8501, tries: int = 50) -> int:
 
 def mark_command(app: Path, project: Path, annotator: str, config: Path | None,
                  port: int | None, host: str = DEFAULT_HOST) -> list[str]:
-    """The `streamlit run` command that opens the marking app: light theme, no developer menu,
-    no usage statistics, no start-up banner, tool prompts or source reloading, listening on
-    `host` only."""
+    """The `streamlit run` command that opens the marking app. It uses the light theme, listens
+    on `host` only, and turns off the developer menu, usage statistics, start-up banner, tool
+    prompts and source reloading."""
     return app_command(app, project, ["--annotator", annotator], config, port, host)
 
 
@@ -627,7 +627,8 @@ def audit_report_lines(cfg: Config, project: Path, show_groups: bool = False) ->
 
 
 def _open_review(cfg: Config, project: Path):
-    """The review project in `project` and its live state, refused as Refused."""
+    """The review project in `project` and its live state. A failure to open it is raised as
+    `Refused`."""
     from drosomark.protocol.review.project import ReviewProject
 
     try:
@@ -677,8 +678,8 @@ def cmd_export(args: argparse.Namespace) -> int:
 
 def _clip_shape(clips: dict[str, Path], cfg: Config
                 ) -> tuple[Callable[[str], int], Callable[[str], int], Callable[[str], str]]:
-    """Functions giving each clip's sample rate, length in samples and file sha256, each clip
-    read once."""
+    """Functions giving each clip's sample rate, length in samples and file sha256. Each clip
+    is read once."""
     seen: dict[str, tuple[int, int, str]] = {}
 
     def shape(key: str) -> tuple[int, int, str]:
@@ -696,8 +697,8 @@ def _clip_shape(clips: dict[str, Path], cfg: Config
 
 
 def _check_strays(project: Path, ann_dir: Path, keys: Sequence[str], cfg: Config) -> None:
-    """Refuse when marks sit beside the clip, in `clips/`, while the annotator's own file holds
-    none: signing off would record real song as a clip holding none."""
+    """Refuse when marks sit beside the clip in `clips/` but the annotator's own file holds
+    none. Signing off would record real song as a clip with no song."""
     found = []
     for k in keys:
         stray = project / CLIPS_DIR / f"{k}{ANNOTATION_SUFFIX}"
@@ -967,7 +968,7 @@ def _tolerances(args: argparse.Namespace, sc: dict) -> tuple[float, float]:
 
 
 def _new_out(out: str | None) -> Path | None:
-    """The `--out` file, refused before anything is computed when it exists or its folder does
+    """The `--out` file. Refused before anything is computed when it exists or its folder does
     not."""
     if out is None:
         return None
@@ -1146,8 +1147,8 @@ def _gold_settings(args: argparse.Namespace, cfg: Config,
 
 
 def _check_pred_on_clip(pred, key: str, row, points: set[str]) -> bool:
-    """Refuse predicted times before 0 s or past the clip's end; False when the clip's length
-    is not recorded, so only the start is checked."""
+    """Refuse predicted times before 0 s or past the clip's end. Returns False when the clip's
+    length is not recorded, so only the start is checked."""
     if pred.empty:
         return True
     start = pred["start_seconds"].astype(float)

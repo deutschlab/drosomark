@@ -13,7 +13,7 @@ def write(tmp_path, text):
     return p
 
 
-def test_the_defaults_reproduce_the_original_rig_settings():
+def test_the_defaults_reproduce_the_reference_rig_settings():
     """The packaged defaults hold the reference rig's marking and audit values."""
     cfg = load_config()
     assert cfg.schema.names == ("pulse", "sine")

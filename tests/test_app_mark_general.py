@@ -409,8 +409,8 @@ def test_the_next_unsigned_key_skips_signed_clips(tmp_path):
 
 @pytest.mark.parametrize("letter", ["N", "C", "Z", "D"])
 def test_check_config_refuses_a_hotkey_an_app_refuses(tmp_path, letter, capsys):
-    """One check for both apps and the command line, which refuses a key either app keeps: N and
-    D are the marking app's, Z the review app's, C Streamlit's. A free letter passes."""
+    """One check serves both apps and the command line. It refuses a key either app keeps: N and
+    D (marking app), Z (review app) and C (Streamlit). A free letter passes."""
     from drosomark.apps import review
     from drosomark.cli import main as cli_main
     from drosomark.schema import LabelSchema

@@ -4,19 +4,18 @@ A decision is about one whole clip:
 
 - `accept`: the marks on screen are written. Classes with marks are `accepted`; every other class
   was checked and found absent, unless the accept lists it as `unexamined` (not checked, so not
-  claimed absent). `hand` lists accepted classes the detector did not author: a
-  point class when at least one of its marks is not a proposal, an interval class only when none
-  of its intervals is a proposal (`editing.hand_classes`); `editing.mark_origins` says it per
-  mark.
+  claimed absent). `hand` lists accepted classes the detector did not author: a point class when at
+  least one of its marks is not a proposal, an interval class only when none of its intervals is a
+  proposal (`editing.hand_classes`). `editing.mark_origins` says it per mark.
 - `reject`: no class is present. The clip trains as a negative example.
 - `uncertain`: left out of training. Nothing is written and nothing is claimed.
 
 A verdict judges one decided clip in the spot-check: `good`, `not_song`, `missed_<class>` for any
 class, and `<class>_off` for a class the clip carries marks of (a point off its event, or an
-interval whose edges are off). A rejected clip is offered `good` and the missed classes only:
-`good` says it holds no song, so `not_song` would say the same. `skip` records
-a clip that could not be shown; it is not a verdict and never keeps a clip out of training, and
-the spot-check counts it as wrong.
+interval whose edges are off). A rejected clip is offered `good` and the missed classes only: `good`
+says it holds no song, so `not_song` would say the same. `skip` records a clip that could not be
+shown. It is not a verdict and never keeps a clip out of training, and the spot-check counts it as
+wrong.
 """
 from __future__ import annotations
 

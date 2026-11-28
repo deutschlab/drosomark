@@ -754,7 +754,8 @@ def test_a_file_held_open_elsewhere_is_replaced_once_it_is_free(tmp_path, monkey
 
 
 def test_a_file_that_stays_held_says_which_file_to_close(tmp_path, monkeypatch):
-    """On Windows."""
+    """On Windows, a file still held after the wait is refused with a message naming it, and the
+    PermissionError is kept as the cause."""
     from drosomark import _io
 
     def busy(a, b):

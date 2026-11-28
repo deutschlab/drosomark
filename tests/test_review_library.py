@@ -443,8 +443,8 @@ def test_verdict_writers_in_parallel_lose_no_row(tmp_path):
 
 
 def test_a_column_the_ledger_lacks_is_added_and_older_rows_are_not_back_filled(tmp_path):
-    """A new field must not corrupt a ledger written before it existed, and every value must land
-    in its own column whatever the order of the keys."""
+    """A new column is added at the end and left empty on the rows written before it. Every value
+    lands in its own column whatever the order of the keys."""
     rp = project(make_project(tmp_path))
     decide(rp, KEY_PULSE, vo.Decision("reject"))
     lg.record_decision(rp.paths, SCHEMA, KEY_EMPTY, vo.Decision("reject"), None, seen_id=None,

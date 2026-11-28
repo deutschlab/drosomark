@@ -1,25 +1,25 @@
-"""The spot-check: which decided clips are re-checked, in what order, and the result it reports.
+"""The spot-check: which decided clips are checked again, in what order, and the result.
 
-Accepting a clip with the detector's marks is one click, so the accepted set has an error rate,
-and the spot-check measures it: the share of a group's clips in a stratum that would teach
-something wrong. Each stratum is a set of decided clips. Its checks run in rounds, and in each
-round each group has its own seeded random order. A group's order is fixed, and its clips shown,
-only once every clip of the group is decided (Uncertain counts as decided), so the first clips
-checked are a random sample of the group's clips in the stratum. A clip that enters the stratum
-after its group's order is fixed is not covered by the round; a new round covers it. A verdict
-counts only in the stratum and round it was recorded in, on the decision it judged.
+Accepting a clip with the detector's marks is one click, so the accepted set has an error rate. The
+spot-check measures it: the share of a group's clips in a stratum that would teach something wrong.
+Each stratum is a set of decided clips. Its checks run in rounds, and in each round each group has
+its own seeded random order. A group's order is fixed, and its clips shown, only once every clip of
+the group is decided (Uncertain counts as decided), so the first clips checked are a random sample
+of the group's clips in the stratum. A clip that enters the stratum after its group's order is fixed
+is not covered by the round; a new round covers it. A verdict counts only in the stratum and round
+it was recorded in, on the decision it judged.
 
-Each round is judged by its own `Rule` and grouped by its own stored settings (`round_settings`):
-both are stored when the round's order is first fixed (round 1) or when the round starts (later
-rounds), never read from the current config. Each group is judged
-at fixed checkpoints (`stats.bounds.checkpoints`): with at most k wrong among the first n_k clips
-of its order it is clean at checkpoint k, otherwise it goes on to the next, and past the last it
-is not clean. Only an unbroken run of checked clips from the start of the order counts, so
-checking out of order cannot pick the sample. With a cluster column a checkpoint passes only when
-the cluster bootstrap is below the tolerance too; that gate can only block, and lies outside the
-guarantee. Round r places its checkpoints for a false-clean chance of alpha_r = (1 - conf) / 2**r,
-so while conf is unchanged all rounds together stay within 1 - conf (`stats.bounds.round_alpha`);
-the report adds up what the stratum's stored rounds spent.
+Each round is judged by its own `Rule` and grouped by its own stored settings (`round_settings`).
+Both are stored when the round's order is first fixed (round 1) or when the round starts (later
+rounds), and are never read from the current config. Each group is judged at fixed checkpoints
+(`stats.bounds.checkpoints`): with at most k wrong among the first n_k clips of its order it is
+clean at checkpoint k, otherwise it goes on to the next, and past the last it is not clean. Only an
+unbroken run of checked clips from the start of the order counts, so checking out of order cannot
+pick the sample. With a cluster column, a checkpoint passes only when the cluster bootstrap is below
+the tolerance too. That gate can only block, and lies outside the guarantee. Round r places its
+checkpoints for a false-clean chance of alpha_r = (1 - conf) / 2**r, so while conf is unchanged all
+rounds together stay within 1 - conf (`stats.bounds.round_alpha`). The report adds up what the
+stratum's stored rounds spent.
 
 The guarantee is about the design: if at least the tolerance of the clips in a group's fixed order
 are wrong, the seeded shuffle leads the rule to call the group clean with probability at most
@@ -27,22 +27,21 @@ alpha_r. The binomial chance bounds that for every number of clips, and a census
 stratum is judged on its own, so S strata may spend up to S * (1 - conf) between them.
 
 Each group's order seed is drawn from the operating system's entropy at the moment that group's
-order is fixed, once every clip of the group is decided, and stored with the group's rows of the
-order, so no group's order can be known before its decisions are made and every order can be
+order is fixed, once every clip of the group is decided. It is stored with the group's rows of the
+order, so no group's order can be known before its decisions are made, and every order can be
 reproduced after (`group_seeds`, `order_by_group`). With `audit.draw_seed` off, every group of a
 round takes the round's seed from `audit.seed`, which is known in advance, and the report says so.
 
-Counted as wrong: a verdict that found the clip wrong (a slip, which stays counted after the clip
-is decided again), a skip, and a clip decided again after it entered the round's order. A group
-is a census when every clip of the group is decided and every clip in its order was judged in
-this round, none skipped: its exact share of the clips in the order is shown with no bound, and
-it is clean when that share is below the tolerance. A census settles the round for the group,
-whatever a checkpoint said before. A group whose order is fully checked but is not a census is
-not clean.
+Counted as wrong: a verdict that found the clip wrong (a slip, which stays counted after the clip is
+decided again), a skip, and a clip decided again after it entered the round's order. A group is a
+census when every clip of the group is decided and every clip in its order was judged in this round,
+none skipped. Its exact share of the clips in the order is shown with no bound, and it is clean when
+that share is below the tolerance. A census settles the round for the group, whatever a checkpoint
+said before. A group whose order is fully checked but is not a census is not clean.
 
-Limits: the reviewer re-checks their own decisions, so the bound covers slips, not a systematic
-misreading. It counts clips, not events: a clip with one missed event counts as a clip with no
-song at all.
+Limits: the reviewer checks their own decisions, so the bound covers slips, not a systematic
+misreading. It counts clips, not events: a clip with one missed event counts the same as a clip with
+no song at all.
 """
 from __future__ import annotations
 
@@ -79,8 +78,8 @@ BUCKET_PREFIX, REJECTED_BUCKET_PREFIX = "bucket:", "rejected:bucket:"
 
 @dataclass(frozen=True)
 class Stratum:
-    """One spot-check view. `kind` is the decision it holds (`accept` or `reject`); `absent` and
-    `bucket` narrow it; `first_look` asks what is heard before the marks are shown."""
+    """One spot-check view. `kind` is the decision it holds (`accept` or `reject`), and `absent`
+    and `bucket` narrow it. `first_look` asks what is heard before the marks are shown."""
 
     key: str
     label: str
@@ -376,10 +375,12 @@ def closed_groups(decisions: Mapping[str, Decision], cands: Candidates) -> set[s
 
 @dataclass(frozen=True)
 class Coverage:
-    """What a round's order leaves out of a stratum. `waiting` are decided clips of groups whose
-    pile is still open, so their order is not fixed yet; `undecided` the candidates still to
-    decide in those groups; `uncovered` the clips that entered the stratum after their group's
-    order was fixed."""
+    """What a round's order leaves out of a stratum.
+
+    - `waiting`: decided clips of groups whose pile is still open, so their order is not fixed yet.
+    - `undecided`: the candidates still to decide in those groups.
+    - `uncovered`: the clips that entered the stratum after their group's order was fixed.
+    """
 
     waiting: int = 0
     undecided: int = 0
@@ -401,15 +402,18 @@ class Pooled:
 class GroupAudit:
     """One group's spot-check in one stratum.
 
-    `run` is the number of clips checked from the start of the group's order with none unchecked
-    between; `counted` is how many of them the result rests on (the checkpoint that decided it,
-    else the whole run), and `flagged` how many of those are wrong. `state` is `short` (before the
-    first checkpoint), `open` (between checkpoints), `clean` or `not clean`. `checkpoint` is the
-    index of the checkpoint that decided the group, or of the next one. `need` is the run the
-    next checkpoint needs, or every clip once the group's pile is closed and it has fewer.
-    `incomplete` marks a group whose order is fully checked but which is not a census, since a
-    clip in it was skipped or decided again without a verdict. `n_uncovered` counts the group's
-    clips that entered the stratum after its order was fixed, which no result here covers.
+    - `run`: the clips checked from the start of the group's order with none unchecked between.
+    - `counted`: how many of them the result rests on (the checkpoint that decided it, else the
+      whole run); `flagged`: how many of those are wrong.
+    - `state`: `short` (before the first checkpoint), `open` (between checkpoints), `clean` or
+      `not clean`.
+    - `checkpoint`: the index of the checkpoint that decided the group, or of the next one.
+    - `need`: the run the next checkpoint needs, or every clip once the group's pile is closed and
+      it has fewer.
+    - `incomplete`: the group's order is fully checked but it is not a census, since a clip in it
+      was skipped or decided again without a verdict.
+    - `n_uncovered`: the group's clips that entered the stratum after its order was fixed, which no
+      result here covers.
     """
 
     n_pool: int
@@ -438,14 +442,20 @@ class GroupAudit:
 @dataclass
 class StratumReport:
     """A stratum's result in one round: the per-group audits and the pooled count over what they
-    rest on. `counted` maps each clip a result rests on to whether it counts as wrong; `history`
-    maps each earlier round to how many clips its verdicts found wrong; `coverage` what the
-    round's order leaves out; `open_groups` the groups with decided clips here whose pile is not
-    closed, each with its count of undecided clips; `in_run` the clips in a group's run.
-    `false_clean` is this round's exact false-clean chance at the tolerance, and `alpha` what the
-    round may spend. `gated` says a training gate holds this stratum. `spent` lists, per round of
-    the stratum so far, its number, what it may spend and its tolerance, as stored; `budget` is
-    1 - conf under the current settings."""
+    rest on.
+
+    - `counted`: each clip a result rests on, mapped to whether it counts as wrong.
+    - `history`: each earlier round, mapped to how many clips its verdicts found wrong.
+    - `coverage`: what the round's order leaves out.
+    - `open_groups`: the groups with decided clips here whose pile is not closed, each with its
+      count of undecided clips.
+    - `in_run`: the clips in a group's run.
+    - `false_clean`: this round's exact false-clean chance at the tolerance; `alpha`: what the round
+      may spend.
+    - `gated`: a training gate holds this stratum.
+    - `spent`: per round of the stratum so far, its number, what it may spend and its tolerance, as
+      stored; `budget`: 1 - conf under the current settings.
+    """
 
     stratum: Stratum
     n_pool: int
@@ -545,9 +555,9 @@ def judge_group(seq: list[str], checked: set[str], flagged: Mapping[str, bool], 
                 n_uncovered: int = 0) -> GroupAudit:
     """Apply the checkpoint rule to one group's order `seq`.
 
-    `level` is the level of the bounds, `boot(keys)` the cluster bootstrap quantile over those
-    clips, or None. `pile_closed` says every clip of the group is decided; `judged` holds the
-    clips a verdict judged, skips and clips decided again without a verdict left out (default:
+    `level` is the level of the bounds, and `boot(keys)` the cluster bootstrap quantile over those
+    clips, or None. `pile_closed` says every clip of the group is decided. `judged` holds the clips
+    a verdict judged, leaving out skips and clips decided again without a verdict (default:
     `checked`). With both, a fully checked order is a census, which settles the group whatever a
     checkpoint said.
     """
@@ -601,15 +611,19 @@ def stratum_report(cfg: Config, stratum: Stratum, order: list[str], verdicts: Ma
                    gated: bool = False) -> StratumReport:
     """The checkpoint rule per group, and a pooled count, over one round of a stratum.
 
-    `order` is the round's order. `verdicts` holds the live verdicts recorded from this stratum
-    in this round on each clip's live decision; `slips` the clips such a verdict found wrong on
-    any decision; `skips` the clips skipped in this round; `redecided` the clips decided again
-    after they entered the round's order. A clip is checked when any of these holds one, and it
-    counts as wrong unless its only record is a live verdict that finds it right. The round is
-    judged by `rule`, its stored settings (default: the settings in `cfg`); the bounds and the
-    cluster bootstrap use the round's own level, 1 - `round_alpha`. `uncovered` are the clips
-    that entered the stratum after their group's order was fixed; `open_groups` and `gated` are
-    passed through to the report.
+    `order` is the round's order. The clip sets are:
+
+    - `verdicts`: the live verdicts recorded from this stratum in this round on each clip's live
+      decision;
+    - `slips`: the clips such a verdict found wrong on any decision;
+    - `skips`: the clips skipped in this round;
+    - `redecided`: the clips decided again after they entered the round's order.
+
+    A clip is checked when any of these holds one, and it counts as wrong unless its only record is
+    a live verdict that finds it right. The round is judged by `rule`, its stored settings (default:
+    the settings in `cfg`). The bounds and the cluster bootstrap use the round's own level,
+    1 - `round_alpha`. `uncovered` are the clips that entered the stratum after their group's order
+    was fixed. `open_groups` and `gated` are passed through to the report.
     """
     rule = _rule(cfg, round_no, rule)
     round_no, tol, level = rule.round_no, rule.tolerance, rule.level
@@ -887,10 +901,12 @@ def report_lines(rep: StratumReport, group_name: Callable[[str], str] = str,
 
 @dataclass(frozen=True)
 class WrongSeconds:
-    """The seconds a stratum's result rests on. `wrong_s` of `counted_s` seconds lie in the
-    `n_wrong` of `n_counted` readable counted clips that count as wrong; `n_unread` counted clips
-    could not be read and are in neither sum. `share` is `wrong_s / counted_s`, NaN when no
-    second was read."""
+    """The seconds a stratum's result rests on.
+
+    `wrong_s` of `counted_s` seconds lie in the `n_wrong` of `n_counted` readable counted clips that
+    count as wrong. `n_unread` counted clips could not be read and are in neither sum. `share` is
+    `wrong_s / counted_s`, NaN when no second was read.
+    """
 
     share: float
     wrong_s: float

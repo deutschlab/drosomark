@@ -60,8 +60,8 @@ def _atomic_bytes(data: bytes, dest: Path) -> None:
 
 
 def _replace(src: str, dest: Path) -> None:
-    """`os.replace`. On Windows it is tried again for a while when another program holds `dest`
-    open; elsewhere a PermissionError is a real one and is raised at once."""
+    """`os.replace`, retried for a while on Windows when another program holds `dest` open.
+    Elsewhere a PermissionError is raised at once."""
     for i in range(REPLACE_TRIES):
         try:
             os.replace(src, dest)
@@ -181,7 +181,7 @@ def _os_unlock(fd: int) -> None:
 
 @contextmanager
 def file_lock(path: str | Path, timeout_s: float = LOCK_TIMEOUT_S) -> Iterator[None]:
-    """Hold an exclusive lock on `path` for the duration of the block.
+    """Hold an exclusive lock on `path` while the block runs.
 
     The lock is an OS lock on `<path>.lock` (`flock` or `msvcrt`), so it excludes other processes
     and threads and is released however its holder exits. The lock file is left in place. Raises

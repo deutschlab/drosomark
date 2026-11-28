@@ -68,19 +68,22 @@ class ReviewState:
     """The live records at one moment.
 
     `verdicts` holds each decided clip's live verdict, from any stratum and round: the latest that
-    finds it wrong, else the latest. The rest is per stratum key, for its current round:
-    `by_stratum` holds the latest live verdict recorded from that stratum; `slips` the clips a
-    verdict from it found wrong on any decision of the clip's current file; `skips` the clips it
-    skipped. `rounds` holds each stratum's current round (1 when absent), `orders` the fixed order
-    of each (stratum, round) with the decision id each clip entered it with, and `history`, per
-    stratum, how many clips each earlier round found wrong. `found_wrong` holds, per clip, the
-    (stratum, round, marks stamp) of each verdict on its current file that found it wrong, and
-    `found_good` the (stratum, round) of each live verdict that finds its live decision right and
-    counts in its group's run (for a clip found wrong in that stratum; see `ReviewProject.state`).
-    `rules` holds each round's stored rule, `settings` its stored settings, `views` the
-    candidates as those settings group them, and `opened_by` why it was opened; `seen` the clips
-    with a verdict row on their current file per (stratum, round). `stale_*` count clips whose
-    rows are all stale.
+    finds it wrong, else the latest. Per stratum key, for its current round, `by_stratum` holds the
+    latest live verdict recorded from that stratum, `slips` the clips a verdict from it found wrong
+    on any decision of the clip's current file, and `skips` the clips it skipped.
+
+    - `rounds`: each stratum's current round (1 when absent).
+    - `orders`: the fixed order of each (stratum, round), with the decision id each clip entered it
+      with.
+    - `history`: per stratum, how many clips each earlier round found wrong.
+    - `found_wrong`: per clip, the (stratum, round, marks stamp) of each verdict on its current file
+      that found it wrong.
+    - `found_good`: the (stratum, round) of each live verdict that finds its live decision right and
+      counts in its group's run (for a clip found wrong in that stratum; see `ReviewProject.state`).
+    - `rules`, `settings`, `views`, `opened_by`: each round's stored rule, its stored settings, the
+      candidates as those settings group them, and why it was opened.
+    - `seen`: the clips with a verdict row on their current file, per (stratum, round).
+    - `stale_*`: counts of clips whose rows are all stale.
     """
 
     decisions: dict[str, Decision]
@@ -469,11 +472,12 @@ class ReviewProject:
 
     def _fix_order(self, stratum: au.Stratum, state: ReviewState, reviewer: str = "") -> None:
         """Fix the place of every clip of the current round's order not fixed yet, whatever the
-        round's result, so every clip shown or judged has its place: the fixed clips, then the
-        pending ones, each group in the order of a seed drawn for it now (`audit.group_seeds`)
-        and stored with its rows. The round's rule and its settings are stored with its first
-        fixed clips; a round stored without settings gets the current ones, with its own rule.
-        The caller holds `spot_lock`."""
+        round's result, so every clip shown or judged has its place.
+
+        The order is the fixed clips, then the pending ones, each group in the order of a seed
+        drawn for it now (`audit.group_seeds`) and stored with its rows. The round's rule and its
+        settings are stored with its first fixed clips. A round stored without settings gets the
+        current ones, with its own rule. The caller holds `spot_lock`."""
         fixed = self.fixed(stratum, state)
         r = state.round_of(stratum.key)
         rule = state.rules.get((stratum.key, r)) or au.new_rule(self.cfg, r)
@@ -503,10 +507,13 @@ class ReviewProject:
         """Record a verdict from `stratum` on the clip's decision `decision_id`, as seen in round
         `round_no`, after fixing the round's order.
 
-        Refused with DecisionConflict, with nothing written: another round started since; the
-        clip decided again since the screen read it; the clip decided again after it entered
-        this round's order, which already counts it as wrong; and a clip not in the round's
-        order (see `order`).
+        Refused with DecisionConflict, with nothing written:
+
+        - another round started since;
+        - the clip decided again since the screen read it;
+        - the clip decided again after it entered this round's order, which already counts it as
+          wrong;
+        - a clip not in the round's order (see `order`).
         """
         def before() -> None:
             state = self.state()
@@ -565,11 +572,11 @@ class ReviewProject:
         return out + [k for k in state.by_stratum.get(stratum.key, {}) if k not in seen]
 
     def new_round_allowed(self, stratum: au.Stratum, state: ReviewState) -> bool:
-        """Whether a new round may start: a group is not clean in the current round and every
-        clip of the round's order has been reopened or decided again since the round saw it; or
-        every group in the order is clean and some clips entered the stratum after their group's
-        order was fixed, which only a new round covers. Each round spends its own share of the
-        error."""
+        """Whether a new round may start. It may when a group is not clean in the current round
+        and every clip of the round's order has been reopened or decided again since the round
+        saw it. It also may when every group in the order is clean and some clips entered the
+        stratum after their group's order was fixed, which only a new round covers. Each round
+        spends its own share of the error."""
         rep = self.report(stratum, state)
         if rep.failed:
             return not self.waiting_for_new_round(stratum, state)
@@ -623,16 +630,15 @@ class ReviewProject:
 
     def gates(self, state: ReviewState) -> list[tuple[au.Stratum, au.StratumReport,
                                                       dict[str, str]]]:
-        """The training gates: per gated stratum, its current round's report and the clips it
-        holds, each with the reason.
+        """The training gates: per gated stratum, its current round's report and the clips it holds,
+        each with the reason.
 
-        A round that is not clean holds every clip of the stratum. A round whose groups in the
-        order are all clean holds the clips it does not cover: clips of a group whose pile is
-        still open, clips that entered after their group's order was fixed, and clips decided
-        again after they entered it, which train only once a round covers their new decision.
-        A round opened
-        to cover late clips holds, until it is clean, only the clips the clean round before it
-        did not cover (`carried`); if it is not clean, it holds every clip again.
+        A round that is not clean holds every clip of the stratum. A round whose groups in the order
+        are all clean holds the clips it does not cover: clips of a group whose pile is still open,
+        clips that entered after their group's order was fixed, and clips decided again after they
+        entered it, which train only once a round covers their new decision. A round opened to cover
+        late clips holds, until it is clean, only the clips the clean round before it did not cover
+        (`carried`). If it is not clean, it holds every clip again.
         """
         out = []
         for st in self.gated_strata():

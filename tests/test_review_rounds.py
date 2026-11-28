@@ -92,12 +92,11 @@ def _closed_pool_false_clean(cfg, runs: int, seed: int, round_no: int = 1) -> fl
 
 @pytest.mark.parametrize("runs", [2500])
 def test_calibration_of_the_exact_rule_at_the_defaults(runs):
-    """A calibration check of the exact rule, not a test of the order: at the defaults, round 1
-    calls a group at the tolerance clean at about the rule's own exact rate, 0.50%. A reflowing
-    order gives the same rate here, so the order is tested by the D2 tests below. Power: with
-    2500 runs the bar is 0.50% + 3 standard errors, about 0.92%, so it catches a rule that spends
-    about twice its share, not a small excess; the exact recursions in test_stats_checkpoints.py
-    are the precise check."""
+    """Checks the exact rule, not the order. At the defaults, round 1 calls a group at the
+    tolerance clean at about the rule's own exact rate, 0.50%. A reflowing order gives the same
+    rate here, so the D2 tests below test the order. Power: with 2500 runs the bar is 0.50% + 3
+    standard errors, about 0.92%. It catches a rule that spends about twice its share, not a small
+    excess. The exact recursions in test_stats_checkpoints.py are the precise check."""
     cfg = load_config()
     fc = false_clean_probability(au.audit_checkpoints(cfg, 1), 0.05)
     assert fc == pytest.approx(0.0049824, abs=1e-6)
@@ -107,11 +106,11 @@ def test_calibration_of_the_exact_rule_at_the_defaults(runs):
 
 def _rounds_ever_clean(cfg, n_clips: int, policy: str, runs: int, seed: int,
                        rmax: int = 10) -> float:
-    """One group of `n_clips`, each wrong with chance equal to the tolerance, through rounds 1 to
-    `rmax`; each round checks its own order to its last checkpoint, or the whole pool when that
-    is smaller. Policy A keeps the same wrong clips in every round; policy C draws them afresh,
-    as if every clip were decided again. The share of runs ever called clean at a checkpoint. A
-    census is left out: it is the pool's exact share, not a bound, and a pool at the tolerance
+    """The share of runs ever called clean at a checkpoint. One group of `n_clips`, each wrong
+    with chance equal to the tolerance, goes through rounds 1 to `rmax`. Each round checks its own
+    order to its last checkpoint, or the whole pool when that is smaller. Policy A keeps the same
+    wrong clips in every round. Policy C draws them afresh, as if every clip were decided again.
+    A census is left out: it is the pool's exact share, not a bound, and a pool at the tolerance
     rate often has fewer wrong clips than the tolerance allows."""
     rng = np.random.default_rng(seed)
     keys = [f"k{i:04d}" for i in range(n_clips)]
@@ -748,7 +747,7 @@ def test_a_verdict_that_counts_as_wrong_cannot_be_undone(tmp_path, verdict):
 
 
 def test_a_slip_then_undo_then_good_cannot_turn_a_failed_round_clean(tmp_path):
-    """The review's path: a slip fails the round; undo is refused, so a Good cannot replace it."""
+    """A slip fails the round. Undo is refused, so a Good cannot replace it."""
     rp = _many(tmp_path, 3, groups=("A",))
     _decided(rp, n_accept=3)
     o = group_order(rp, "A")
@@ -1001,8 +1000,8 @@ def _set_audit(rp, **audit):
 
 
 def _review_scenario(cfg):
-    """The review's scenario: 400 clips, wrong at positions 100, 140 and 180 of the round-1
-    order, checked to the last default checkpoint."""
+    """400 clips, wrong at positions 100, 140 and 180 of the round-1 order, checked to the last
+    default checkpoint."""
     keys = [f"k{i:04d}" for i in range(400)]
     order = au.audit_order(keys, cfg, 1)
     wrong = {order[100], order[140], order[180]}
@@ -1095,7 +1094,7 @@ def test_stored_settings_that_cannot_be_read_are_refused(tmp_path):
 
 @pytest.mark.parametrize("gated", [False, True])
 def test_a_group_with_undecided_clips_is_listed_and_blocks_a_pass(tmp_path, gated):
-    """The review's C2 scenario: group B has one clip undecided and three decided."""
+    """Group B has one clip undecided and three decided."""
     rp = _many(tmp_path, 8, groups=("A", "B"), settings=GATED if gated else SMALL)
     keys = rp.cands.keys
     for k in keys[:7]:

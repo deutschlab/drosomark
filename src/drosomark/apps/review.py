@@ -919,7 +919,7 @@ def absent_if_accepted(setup: Setup, work: mk.Marks, clip_key: str | None = None
 def _request_accept(setup: Setup, c: Clip, drawn: str, seen_id: str, swept: float) -> None:
     """Accept at once when the whole clip has been looked over or no class would be recorded
     absent; otherwise ask first. A press that Accept would refuse goes straight to it, so the
-    refusal is said."""
+    refusal is shown."""
     editor = state("editors", {}).get(c.key)
     if editor is None:
         return
@@ -1326,8 +1326,9 @@ def crest_span(schema: LabelSchema, work: mk.Marks, lo: int, hi: int,
 
 def _envelope_panel(setup: Setup, c: Clip, editor: dict, lo: int, hi: int, channel: int,
                     show_marks: bool = True) -> None:
-    """The two band-energy envelopes over the view, and the crest factor of the point band:
-    transients spike and fall back, a sustained tone lifts and stays up. The crest is read over
+    """The two band-energy envelopes over the view, and the crest factor of the point band.
+
+    Transients spike and fall back; a sustained tone lifts and stays up. The crest is read over
     the first interval mark in view, or around the view when none is in view or the marks are
     hidden (`crest_window`), and only where the point band stands clear of noise
     (`crest_reading`). The ends of the clip are shaded for the slower band's settling time."""
@@ -1527,8 +1528,8 @@ def _channel_picker(setup: Setup, c: Clip, lo: int, hi: int, default: int, mode:
 
 
 def _marks_list(setup: Setup, c: Clip, editor: dict, ck: str, editable: bool) -> None:
-    """Every mark, with go to, remove and put back, and each proposed point's prominence,
-    `marking.marks_list_max` to a page: the marks in the view first, marked `· in view`, then
+    """The marks list, `marking.marks_list_max` to a page, with go to, remove and put back, and
+    each proposed point's prominence. The marks in the view come first, marked `· in view`, then
     the rest in time order."""
     work, props, fs = editor["work"], editor["props"], c.fs
     cap = int(setup.cfg["marking"]["marks_list_max"])
@@ -1890,8 +1891,8 @@ def _pile(setup: Setup, rs: ReviewState) -> None:
 
 
 def _messages() -> None:
-    """This run's message, here beside the controls where the person is looking, and any posted
-    while drawing. A question the status line asks is also toasted."""
+    """Show this run's message beside the controls, where the person is looking, and any message
+    posted while drawing. A question the status line asks is also toasted."""
     toast = st.session_state.pop("_toast", None)
     if toast:
         st.toast(toast)
@@ -2078,8 +2079,8 @@ def verdict_keys(schema: LabelSchema) -> dict[str, str]:
 
 def _press_verdict(verdict: str, setup: Setup, key: str, decision: Decision, stratum: Stratum,
                    first_look: str, order: list[str], decision_id: str, round_no: int) -> None:
-    """Good is saved at once. Any other verdict cannot be undone, so its first press only asks,
-    and a second press, after `review.min_decision_gap_s`, saves it."""
+    """Save a verdict press. Good is saved at once. Any other verdict cannot be undone, so its
+    first press only asks, and a second press, after `review.min_decision_gap_s`, saves it."""
     asked = state("ask_verdict", {})
     tag = (key, decision_id, round_no)
     if verdict != GOOD and asked.get(tag) != verdict:

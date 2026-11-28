@@ -23,8 +23,8 @@ _OPEN_SECTIONS: frozenset[str] = frozenset({"assignment.person_of"})
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):
-    """A safe YAML loader that refuses a key repeated in one mapping, which plain YAML resolves by
-    keeping the last copy without a word."""
+    """A safe YAML loader that refuses a key repeated in one mapping. Plain YAML silently keeps
+    the last copy."""
 
     def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
         seen: dict[Any, int] = {}
@@ -74,7 +74,7 @@ def _merge(base: dict, over: dict, where: str = "") -> dict:
 
 @dataclass(frozen=True)
 class Config:
-    """Validated settings. `raw` holds the merged dictionary; `schema` the label classes."""
+    """Validated settings. `raw` is the merged dictionary and `schema` the label classes."""
 
     raw: dict[str, Any]
     schema: LabelSchema
@@ -472,8 +472,8 @@ def load_config(path: str | Path | None = None) -> Config:
 
 
 def _validate_strip(schema: LabelSchema, strip_s: float) -> None:
-    """A point class's view must be shorter than the strip: the strip is what the sign-off's
-    whole-clip check counts, and with no strip that check could never be met."""
+    """Refuse a point class whose view is not shorter than the strip. The sign-off's whole-clip
+    check counts the strip, so without one that check could never be met."""
     for c in schema.points:
         if c.span_s >= strip_s:
             raise ValueError(f"class {c.name!r} has span_s {c.span_s:g} s, which is not shorter "

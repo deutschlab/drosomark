@@ -83,9 +83,9 @@ def read_candidates(path: str | Path, cfg: Config, clip_set: Iterable[str]) -> C
     """The candidate table at `path`, checked.
 
     Refused: a missing file or `clip_key` column, a blank, invalid or repeated key, two keys that
-    differ only in case, a key with no
-    clip file in `clip_set`, a configured column that is missing, a blank cell in the group,
-    cluster or bucket column, and a `channel` that is not a whole number >= 0.
+    differ only in case, a key with no clip file in `clip_set`, a configured column that is missing,
+    a blank cell in the group, cluster or bucket column, and a `channel` that is not a whole number
+    >= 0.
     """
     path = Path(path)
     if not path.is_file():

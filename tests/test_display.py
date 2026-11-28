@@ -21,7 +21,7 @@ def cfg_with(tmp_path, text):
     return load_config(p)
 
 
-def test_at_10_khz_the_defaults_are_the_original_sample_counts():
+def test_at_10_khz_the_defaults_are_the_reference_sample_counts():
     d = resolve_display(load_config(), 10_000)
     assert (d.point.nperseg, d.point.noverlap) == (256, 224)
     assert (d.interval.nperseg, d.interval.noverlap) == (800, 700)

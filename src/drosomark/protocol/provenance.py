@@ -79,8 +79,8 @@ def manifest_text(hashes: Mapping[str, str]) -> str:
 
 
 def read_manifest(path: str | Path) -> dict[str, str]:
-    """`{path: sha256}` from a manifest file. Refuses a malformed line, a repeated path or an empty
-    manifest, naming the line."""
+    """`{path: sha256}` from a manifest file. Refused, naming the line: a malformed line, a
+    repeated path and an empty manifest."""
     path = Path(path)
     out: dict[str, str] = {}
     for i, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):

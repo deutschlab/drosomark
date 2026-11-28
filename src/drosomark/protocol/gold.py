@@ -1,17 +1,17 @@
-"""The signed-off gold set: every clip an annotator signed off, with the marks the sign-off
-vouches for, and its export to a folder.
+"""The signed-off gold set: every clip an annotator signed off, with the marks the sign-off vouches
+for, and its export to a folder.
 
-A sign-off row vouches for the classes it lists, on the marks file whose sha256 it records. A row
-whose file does not have that sha256 (edited after sign-off, or gone), or that records none, is
-refused: the marks it vouches for cannot be told apart from later edits. Sign such clips off again.
+A sign-off row vouches for the classes it lists, on the marks file whose sha256 it records. A row is
+refused when its file has another sha256 (edited after sign-off) or is gone, or when it records
+none: the marks it vouches for cannot be told apart from later edits. Sign such clips off again.
 
-The export writes `<annotator>/<clip_key>_annotations.csv` for each signed-off clip, holding only
-the rows of the classes signed off, `manifest.csv` with one row per file, and `gold_export.json`.
-The manifest carries the audio each clip's marks were made on (`clip_sha256`, `samplerate`,
-`n_samples`, from the sign-off row), the clip's `recording` and `group` from the project's
-`clips.csv` when there is one, and `saved_by_app`: whether the marking app's log records saving
-the very bytes signed off. The sidecar records the settings file's name and the sha256 of the
-settings in force, the `score` settings, the classes, the manifest's sha256 and the file count.
+The export writes `<annotator>/<clip_key>_annotations.csv` for each signed-off clip, with only the
+rows of the classes signed off, plus `manifest.csv` (one row per file) and `gold_export.json`. The
+manifest carries the audio each clip's marks were made on (`clip_sha256`, `samplerate`, `n_samples`,
+from the sign-off row), the clip's `recording` and `group` from the project's `clips.csv` when there
+is one, and `saved_by_app`: whether the marking app's log records saving the very bytes signed off.
+The sidecar records the settings file's name, the sha256 of the settings in force, the `score`
+settings, the classes, the manifest's sha256 and the file count.
 """
 from __future__ import annotations
 
@@ -247,11 +247,14 @@ def _edited(folder: Path, what: str) -> ValueError:
 def read_gold_export(folder: str | Path) -> GoldExport:
     """A gold export, every file read once and checked.
 
-    Refused (ValueError): a missing manifest or sidecar; a manifest whose sha256 or row count
-    differs from the sidecar's; a listed file that is missing, lies outside the folder, differs
-    from its `exported_sha256`, or holds marks of a class not in its `classes_examined`; a file
-    signed off for every class whose bytes differ from its `annotation_sha256`; and a file in the
-    folder the manifest does not list (hidden files and lock files aside).
+    Refused (ValueError):
+
+    - a missing manifest or sidecar;
+    - a manifest whose sha256 or row count differs from the sidecar's;
+    - a listed file that is missing, lies outside the folder, differs from its `exported_sha256`, or
+      holds marks of a class not in its `classes_examined`;
+    - a file signed off for every class whose bytes differ from its `annotation_sha256`;
+    - a file in the folder the manifest does not list (hidden files and lock files aside).
     """
     folder = Path(folder)
     for name in (MANIFEST, SIDECAR):

@@ -11,7 +11,7 @@ Streamlit script run; `argv` is the list after `--`, and None reads `sys.argv[1:
 The folder holds `clips/<key>.<ext>` (any format with a reader), `annotation_queue.csv` and
 `annotations/<id>/`. Marks are saved after every change to `annotations/<id>/<key>_annotations.csv`,
 notes to `annotations/<id>/notes.md`, and the tool's fingerprint and each save to
-`annotations/<id>/marking_tool.log`; that folder is made for an annotator on the roster.
+`annotations/<id>/marking_tool.log`. That folder is made for an annotator on the roster.
 Sign-offs go to `annotations/reviewed.csv`. A folder holding `PRACTICE.txt` is a practice set: its
 work is never packaged to be sent back.
 
@@ -449,10 +449,12 @@ UNLOCK_HINT = "Tick 'allow changes to this signed-off clip' first."
 
 
 def lock_reason(setup: Setup, clip_key: str) -> str | None:
-    """Why no change may be made to this clip now, or None. Read from the sign-off record at the
-    moment of the change, so a sign-off made in another tab locks the very next change. A clip
-    this annotator signed off is locked until unlocked, unless its file changed since the sign-off
-    (it then waits for a new sign-off); an unreadable record locks every clip."""
+    """Why no change may be made to this clip now, or None.
+
+    Read from the sign-off record at the moment of the change, so a sign-off made in another tab
+    locks the very next change, and an unreadable record locks every clip. A clip this annotator
+    signed off is locked until unlocked, unless its file changed since the sign-off (it then
+    waits for a new sign-off)."""
     try:
         led = read_ledger_from_config(setup.cfg, setup.ledger)
     except (ValueError, OSError):
@@ -730,7 +732,7 @@ def _nav_chart(chart, counter: str, **kw) -> None:
 def _new_clicks(key: str, names: tuple[str, ...]) -> tuple[list[tuple[str, int]], bool]:
     """Every sample newly clicked on marking chart `key` since its last event, as (panel, sample),
     and whether the event only took a sample out of the selection. The click layers toggle, so two
-    clicks merged into one event both arrive; a sample clicked twice leaves the selection, and that
+    clicks merged into one event both arrive. A sample clicked twice leaves the selection, and that
     is reported, never read as a click."""
     sel = (st.session_state.get(key) or {}).get("selection") or {}
     now = {nm: [int(v["n"]) for v in (sel.get(nm) or [])
@@ -1270,11 +1272,12 @@ def _set_edge(setup: Setup, clip_key: str, marks: mk.Marks, cls: str, item: tupl
 
 def _marks_editor(setup: Setup, c: Clip, marks: mk.Marks, lo: int, hi: int, ck: str,
                   locked: bool) -> None:
-    """Delete, adjust or go to marks. Every mark is listed, point marks `marks_list_max` to a page;
-    the marks in the view come first, marked `· in view`, and the pages hold the rest in time
-    order. Widgets are keyed on the mark itself, never its place in the list, so deleting one
-    never hands its values to the next. A pair flagged as one event marked twice gets a delete
-    button for each of its marks.
+    """The marks list: delete, adjust or go to any mark.
+
+    Every mark is listed, point marks `marks_list_max` to a page. The marks in the view come
+    first, marked `· in view`, then the rest in time order. Widgets are keyed on the mark
+    itself, never its place in the list, so deleting one never hands its values to the next. A
+    pair flagged as one event marked twice gets a delete button for each of its marks.
     """
     fs, schema = c.fs, setup.schema
     cap = int(setup.cfg["marking"]["marks_list_max"])
@@ -1445,9 +1448,9 @@ def _shown_pct(seen: np.ndarray) -> int:
 
 
 def needs_look(cls: LabelClass, marks: mk.Marks) -> bool:
-    """Whether signing off `cls` needs its strip to have shown the whole clip: a point class with
-    marks, whose misses gather at the ends of a run, and any class with none, since signing it
-    off claims it is absent from the whole clip."""
+    """Whether signing off `cls` needs its strip to have shown the whole clip. It does for a point
+    class with marks, whose misses gather at the ends of a run, and for any class with none,
+    since signing it off claims it is absent from the whole clip."""
     if cls.kind == "point":
         return True
     return not marks.intervals[cls.name]
@@ -1761,8 +1764,8 @@ def count_shown(seen: np.ndarray, lo: int, hi: int, n: int, strip_len: int,
 
 
 def _restore_from_url(setup: Setup, spans: list[float]) -> None:
-    """On a fresh session, open the clip, centre, view width, mode and channel in the address
-    bar. A value that does not fit this project is ignored."""
+    """On a fresh session, open the clip, centre, view width, mode and channel given in the
+    address bar. A value that does not fit this project is ignored."""
     q, keys = st.query_params, setup.keys
     try:
         _set_clip(int(q.get("clip", 1)), len(keys))
@@ -1971,9 +1974,9 @@ def interval_trace_band(setup: Setup, c: Clip,
 
 
 def clarity_band(setup, c, mode: str) -> tuple[float, float] | None:
-    """The band clarity is read on: the interval band (`review.envelope.interval_band_hz`) while
-    marking an interval class, else the point band-pass, else the interval band; None (the raw
-    trace) when neither applies. A raw trace would rank channels by their hum."""
+    """The band clarity is read on. It is the interval band (`review.envelope.interval_band_hz`)
+    while marking an interval class, else the point band-pass, else the interval band. None (the
+    raw trace) when neither applies; a raw trace would rank channels by their hum."""
     interval = mode != MOVE and setup.schema.get(mode).kind == "interval"
     if not interval and c.d.point_band_hz is not None:
         return c.d.point_band_hz

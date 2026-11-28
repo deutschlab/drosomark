@@ -92,10 +92,9 @@ def check_queue_record(path: str | Path) -> None:
 def read_queue(path: str | Path, known_keys: Iterable[str]) -> list[str]:
     """The clip keys of the queue at `path`, in queue order.
 
-    Refused: a queue that differs from its `annotation_queue.json` record, a missing file or
-    column, an `order` that is not a whole number or repeats, a blank,
-    padded, invalid or repeated key, and a queue that does not name exactly the clips in
-    `known_keys`.
+    Refused: a queue that differs from its `annotation_queue.json` record, a missing file or column,
+    an `order` that is not a whole number or repeats, a blank, padded, invalid or repeated key, and
+    a queue that does not name exactly the clips in `known_keys`.
     """
     if known_keys is None or isinstance(known_keys, str):
         raise TypeError("read_queue needs the clip set (`known_keys`) the queue was made for")

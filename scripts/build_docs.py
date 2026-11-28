@@ -33,7 +33,7 @@ _ITEM_LINE = re.compile(r"^(\s*)- (.*)$")
 # ------------------------------------------------------------------------- settings reference
 
 def _split_comment(text: str) -> tuple[str, str | None, int]:
-    """`text` cut into its value and its inline comment, with the comment's column (-1: none).
+    """Split `text` into its value, its inline comment and the comment's column (-1: none).
     A `#` inside quotes, or not after a space, is part of the value."""
     quote = None
     for i, ch in enumerate(text):
@@ -48,9 +48,11 @@ def _split_comment(text: str) -> tuple[str, str | None, int]:
 
 
 def settings_rows(text: str) -> list[dict]:
-    """One row per setting of a commented YAML file, in file order: its dotted `path`, its
-    `value` as written, whether it is a `section` (a mapping of settings), and its `doc`, from the
-    comment lines above it and the comment after it with any lines that continue it."""
+    """One row per setting of a commented YAML file, in file order.
+
+    A row holds the dotted `path`, the `value` as written, whether it is a `section` (a mapping of
+    settings) and the `doc`: the comment lines above it, then the comment after it and any lines
+    that continue it."""
     rows: list[dict] = []
     stack: list[tuple[int, str]] = []
     pending: list[str] = []
@@ -119,8 +121,8 @@ def _code(text: str) -> str:
 
 
 def settings_reference() -> str:
-    """Every setting in default.yaml, grouped by top-level section, with its default and what its
-    comment says."""
+    """Every setting in default.yaml, grouped by top-level section, with its default and its
+    comment."""
     rows = settings_rows(DEFAULTS.read_text(encoding="utf-8"))
     out: list[str] = []
     for top in (r for r in rows if r["depth"] == 0):

@@ -1,8 +1,8 @@
 """NumPy `.npy` clips, whose sample rate comes from the reader or a JSON sidecar.
 
 The sidecar shares the clip's stem (`clip.npy` -> `clip.json`) and holds `{"samplerate": 10000}`
-(the key is configurable). When the reader's `fs` and the sidecar both exist they must agree;
-when neither does the clip is refused.
+(the key is configurable). If the reader has an `fs` and there is a sidecar, the two must agree.
+With neither, the clip is refused.
 """
 from __future__ import annotations
 

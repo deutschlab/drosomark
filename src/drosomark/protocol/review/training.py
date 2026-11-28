@@ -1,11 +1,11 @@
 """Which decided clips enter training, and the export that hands them on.
 
-A human decision is the only way in: a clip with no live decision is left out whatever its
-proposals say. An uncertain clip is left out. An accept trains with its marks and a reject trains
-as a negative example, unless a live spot-check verdict says it would teach something wrong (it
-is left out until it is decided again) or the clip is held: a training gate holds it until its
-stratum is clean, or a verdict found its marks wrong and they are unchanged. A verdict can only
-keep a clip out, never let one in.
+A human decision is the only way in: a clip with no live decision is left out whatever its proposals
+say, and so is an uncertain clip. An accept trains with its marks and a reject trains as a negative
+example, with two exceptions. A clip a live spot-check verdict says would teach something wrong is
+left out until it is decided again. A held clip waits: a training gate holds it until its stratum is
+clean, and a clip whose marks a verdict found wrong is held while they are unchanged. A verdict can
+only keep a clip out, never let one in.
 
 The export writes the marks of every clip that trains, `manifest.csv` with one row per candidate
 (whether it trains, why not, and where its decision came from) and `export.json` with what the
@@ -72,10 +72,11 @@ def training_table(cands: Candidates, decisions: Mapping[str, Decision],
                    decision_rows: Mapping[str, Mapping], verdicts: Mapping[str, str],
                    schema: LabelSchema, *, held: Mapping[str, str],
                    verdict_rows: Mapping[str, Mapping] | None = None) -> pd.DataFrame:
-    """One row per candidate: its status, whether it trains, its decision and live verdict (with
-    the stratum and round it came from), why a held clip is held, the decision row's provenance
+    """One row per candidate: its status, whether it trains, its decision and live verdict (with the
+    stratum and round it came from), why a held clip is held, the decision row's provenance
     (`DECISION_FIELDS`), and its group, cluster and bucket columns when set (blind ones too).
-    `held` maps each held clip to the reason; it is required, so no table is built without the
+
+    `held` maps each held clip to the reason. It is required, so no table is built without the
     gates (`ReviewProject.training_table` passes them)."""
     vrows = verdict_rows or {}
     rows = []
@@ -158,16 +159,17 @@ def manifest_table(table: pd.DataFrame, cands: Candidates, schema: LabelSchema,
 
 def export_training(paths: ReviewPaths, table: pd.DataFrame, schema: LabelSchema,
                     out_dir: str | Path, record: Mapping[str, object] | None = None) -> Path:
-    """Copy the marks of every clip that trains into `out_dir`, write `manifest.csv` (every row
-    of `table`) and `export.json` (`record`, with the count of each status) beside them; return
-    the manifest's path.
+    """Copy the marks of every clip that trains into `out_dir`, write `manifest.csv` (every row of
+    `table`) and `export.json` (`record`, with the count of each status) beside them, and return the
+    manifest's path.
 
     The manifest is for training, not for the reviewer: it carries the blind columns. A consumer
     keeps the rows whose `trains` is true; their marks file is `annotation_file`. All or nothing:
-    the files are written to a temporary folder beside `out_dir` and moved into place at the
-    end. Refused, before anything is written: a folder that is not empty, and a clip that trains
-    whose marks file is missing, changed since its decision wrote it, or carries other classes
-    than its decision names (a reject carries none).
+    the files are written to a temporary folder beside `out_dir` and moved into place at the end.
+
+    Refused, before anything is written: a folder that is not empty, and a clip that trains whose
+    marks file is missing, changed since its decision wrote it, or carries other classes than its
+    decision names (a reject carries none).
     """
     out_dir = Path(out_dir)
     if out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir())):

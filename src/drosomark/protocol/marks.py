@@ -145,9 +145,8 @@ class Marks:
     # ------------------------------------------------------------------ points
 
     def add_point(self, name: str, sample: object, channel: object) -> None:
-        """Add one point mark. A second mark of the class on the same sample, on any channel, is
-        refused.
-        """
+        """Add one point mark. Refused: a second mark of the class on the same sample, on any
+        channel."""
         self._kind(name, "point")
         n = self._sample(sample, f"{name} mark")
         ch = self._channel(channel)
@@ -167,8 +166,7 @@ class Marks:
 
     def add_interval(self, name: str, start: object, stop: object, channel: object) -> None:
         """Add one interval, edges in samples. Refused: stop not after start, or a repeat of an
-        existing start and stop.
-        """
+        existing start and stop."""
         self._kind(name, "interval")
         a = self._sample(start, f"{name} edge")
         b = self._sample(stop, f"{name} edge")
@@ -443,14 +441,15 @@ def read_annotation(path: str | Path, schema: LabelSchema,
                     n_samples: int | None = None, data: bytes | None = None) -> pd.DataFrame:
     """An annotation file for scoring, its names checked against `schema`.
 
-    Also accepts files with no `channel` column, and drops placeholder rows (no start, no real
-    channel), counting them in `.attrs["n_placeholder_rows"]`. Refused, naming the row: an empty
-    file, a missing column, a negative, non-whole or (given `n_channels`) out-of-range channel, an
-    unknown name, a missing start, a missing or early stop, a point with stop != start, and an
-    interval with stop == start. Given
-    `fs`, a time off the sample grid or before the clip is refused; given `n_samples` too, a point
-    at or past `n_samples` and an interval ending past it. `data`, when given, is read in place of
+    Also accepts files with no `channel` column. Placeholder rows (no start, no real channel) are
+    dropped and counted in `.attrs["n_placeholder_rows"]`. `data`, when given, is read in place of
     the file's bytes, so a caller can check and hash the same bytes.
+
+    Refused, naming the row: an empty file, a missing column, a negative, non-whole or (given
+    `n_channels`) out-of-range channel, an unknown name, a missing start, a missing or early stop, a
+    point with stop != start, and an interval with stop == start. Given `fs`, a time off the sample
+    grid or before the clip is refused. Given `n_samples` too, so is a point at or past `n_samples`
+    and an interval ending past it.
     """
     path = Path(path)
     if n_channels is not None:
