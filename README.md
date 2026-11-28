@@ -10,14 +10,15 @@ drosomark has two apps:
 - **Review.** A detector proposes events, and a reviewer accepts, fixes or rejects each clip.
   Use it to build a training set.
 
-The review app also runs a spot-check. It re-checks a random sample of the reviewed clips, in a
-fixed order set by a seed, and calls a group of clips clean only at set checkpoints. The
-checkpoints come from exact binomial calculations. With the default settings, a group in which 5%
-or more of the clips are wrong is called clean with a probability of at most 1%, over all rounds
-together.
+The review app also has a spot-check, which measures how many reviewed clips are wrong. It
+re-checks a random sample of them, in an order fixed by a seed so the reviewer cannot choose
+which clips get checked. A group of clips passes only at fixed checkpoints, worked out with exact
+binomial statistics. With the default settings, a group in which 5% or more of the clips are
+wrong passes with a probability of at most 1%, counting all rounds together.
 
-Each project can name a written marking convention. Every sign-off then records the version and
-hash of the rules it was made under, and every session logs the exact version of the tool.
+If you write down your marking rules and name the file in the project settings, every sign-off
+records which version of the rules it followed, with the file's hash. Every session also logs
+the exact version of the tool.
 
 Both apps run in the browser. They work with any number of channels and any sample rate, and the
 label classes and settings come from one YAML file.
@@ -28,7 +29,7 @@ The tools are a pre-release: commands and file formats may still change.
 
 Cut your recordings into clips, then split them by recording into two sets. The test set is
 marked by hand and never trains anything. The training set starts from a detector's proposals,
-which a reviewer checks. Each box names the drosomark command for that step.
+which a reviewer checks. Where a step is a drosomark command, the box names it.
 
 ```mermaid
 flowchart TD
@@ -119,10 +120,7 @@ drosomark mark --dir my_practice --annotator trainee
 Mark the pulses and sine bouts in each clip, tick each class as checked, and sign the clip off.
 Then compare your marks in `my_practice/annotations/trainee/` with `my_practice/answers.csv`.
 
-![The marking app on a practice clip with four channels. Pulses are marked as orange lines and
-a sine bout as a shaded band, over the band-passed trace and two spectrograms. The sidebar holds
-the clip list and the sign-off boxes, and the strip at the bottom shows every
-channel.](docs/images/mark-app.png)
+![Screenshot of the marking app](docs/images/mark-app.png)
 
 *The marking app on the first practice clip, with its marks drawn. Pulses are orange lines and
 the sine bout is a shaded band. The buttons above the trace switch between moving the view and
@@ -138,9 +136,7 @@ drosomark audit-report --dir my_review_demo
 drosomark export --dir my_review_demo --out my_training_set
 ```
 
-![The review app on a practice clip. A detector proposed nine pulses and one sine bout, and the
-pulses sit inside the sine interval, so a red message refuses Accept until the reviewer removes
-them or moves the sine edge.](docs/images/review-app.png)
+![Screenshot of the review app](docs/images/review-app.png)
 
 *The review app on a practice clip whose proposals contain a deliberate error: the detector put
 nine pulses inside its own sine bout. Accept (key 1) is refused until the marks are fixed. Reject
@@ -148,8 +144,8 @@ nine pulses inside its own sine bout. Accept (key 1) is refused until the marks 
 
 Fix the proposed marks and decide each clip, then switch to the spot-check in the sidebar.
 `audit-report` prints the result of the spot-check. `export` copies the marks of the clips that
-go into training. Its `manifest.csv` lists every clip, with a `trains` column. The audio is not
-copied and stays in `clips/`.
+go into training. Its `manifest.csv` lists every clip, and its `trains` column says whether the clip goes into
+training. The audio is not copied and stays in `clips/`.
 
 A third example, `other_rig`, shows a different setup: one channel at 44.1 kHz, with two classes
 called `click` and `trill`, on synthetic test signals rather than fly song. Copy it with
