@@ -271,7 +271,7 @@ def count_cell(per_class: dict[str, int]) -> str:
 
 def signature(marks: Marks) -> str:
     """A short hash of the marks, to tell whether they changed between drawing and a press."""
-    return hashlib.blake2b(marks.to_frame().to_csv(index=False).encode(),
+    return hashlib.blake2b(marks.to_frame().to_csv(index=False, lineterminator="\n").encode(),
                            digest_size=8).hexdigest()
 
 

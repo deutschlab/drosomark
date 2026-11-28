@@ -138,6 +138,8 @@ def test_gold_export_writes_the_signed_files_a_manifest_and_a_sidecar(gold, proj
     assert side["config"] == {"file": "config.yaml", "sha256": resolved_config_sha256(cfg.raw)}
     assert side["score"] == cfg["score"] and side["files"] == 3
     assert str(project) not in (out / "gold_export.json").read_text()
+    # The same bytes on every OS, so an export hashes alike wherever it is checked.
+    assert not [f.name for f in out.rglob("*") if f.is_file() and b"\r" in f.read_bytes()]
     assert "signed off for some classes only" in text
 
 
@@ -310,7 +312,7 @@ def test_an_edited_gold_export_is_refused(gold, edit, why):
         _edit_csv(man, lambda d: d.drop(index=d.index[-1], inplace=True))
         _reseal(out)
     elif edit == "outside":
-        (out.parent / "planted.csv").write_text(HEADER)
+        (out.parent / "planted.csv").write_text(HEADER, newline="\n")
         sha = hashlib.sha256(HEADER.encode()).hexdigest()
         def plant(d):
             d.loc[d.index[-1], ["file", "exported_sha256"]] = ["../planted.csv", sha]
@@ -323,7 +325,7 @@ def test_an_edited_gold_export_is_refused(gold, edit, why):
         f = out / "a1" / f"{key}_annotations.csv"
         body = HEADER + ("pulse,0.2,0.2,0\nsine,0.1,0.2,0\n" if edit == "class"
                          else "pulse,0.1,0.1,0\n")
-        f.write_text(body)
+        f.write_text(body, newline="\n")
         sha = hashlib.sha256(body.encode()).hexdigest()
 
         def put(d):

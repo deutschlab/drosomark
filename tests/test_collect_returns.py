@@ -232,12 +232,12 @@ def test_two_packs_in_one_second_get_two_names_and_neither_is_replaced(tmp_path)
     from drosomark.protocol.returns import new_pack_stamp
     src = tmp_path / "annotations" / "a1"
     src.mkdir(parents=True)
-    (src / "k1_annotations.csv").write_text(marks(1))
+    (src / "k1_annotations.csv").write_text(marks(1), newline="\n")
     now = datetime(2026, 11, 1, 10, 0, 0, 123456, tzinfo=UTC)
     out = tmp_path / "zips"
     s1 = new_pack_stamp(out, "a1", now)
     z1, _ = package_return(src, tmp_path / "none.csv", out, "a1", s1)
-    (src / "k1_annotations.csv").write_text(marks(2))
+    (src / "k1_annotations.csv").write_text(marks(2), newline="\n")
     s2 = new_pack_stamp(out, "a1", now)
     z2, _ = package_return(src, tmp_path / "none.csv", out, "a1", s2)
     assert (s1, s2) == ("20261101T100000_123456Z", "20261101T100000_123456Z-2")
@@ -308,8 +308,8 @@ def test_collecting_flags_signed_clips_whose_marks_changed_or_carry_no_hash(tmp_
     good = hashlib.sha256(marks(1).encode()).hexdigest()
     src = tmp_path / "src" / "annotations" / "a1"
     src.mkdir(parents=True)
-    (src / "k1_annotations.csv").write_text(marks(1))
-    (src / "k2_annotations.csv").write_text(marks(2))     # edited after its sign-off
+    (src / "k1_annotations.csv").write_text(marks(1), newline="\n")
+    (src / "k2_annotations.csv").write_text(marks(2), newline="\n")     # edited after its sign-off
     led = src.parent / REVIEW_LEDGER
     led.write_text("clip_key,annotator,classes,reviewed_utc,convention_version,convention_sha256,"
                    f"annotation_sha256\nk1,a1,pulse|sine,{T1},,,{good}\n"

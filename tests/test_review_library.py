@@ -1413,3 +1413,12 @@ def test_unexamined_classes_that_contradict_the_decision_are_refused(kind, accep
                                                                      match):
     with pytest.raises(ValueError, match=match):
         vo.Decision(kind, accepted, (), unexamined)
+
+
+def test_the_marks_signature_is_the_same_on_windows(monkeypatch):
+    """pandas ends rows with the OS line ending unless told; the signature must not."""
+    import os
+    m = marks(points=[("pulse", 100, 0)], intervals=[("sine", 200, 900, 1)])
+    here = ed.signature(m)
+    monkeypatch.setattr(os, "linesep", "\r\n")
+    assert ed.signature(m) == here

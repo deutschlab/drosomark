@@ -224,7 +224,8 @@ def export_gold(project: str | Path, cfg: Config, out: str | Path,
                 "classes": [{"name": c.name, "kind": c.kind} for c in cfg.schema.classes],
                 "clips": int(manifest["clip_key"].nunique()), "files": len(manifest),
                 "manifest_sha256": sha256_of(man_bytes)}
-        (tmp / SIDECAR).write_text(json.dumps(side, indent=2) + "\n", encoding="utf-8")
+        (tmp / SIDECAR).write_text(json.dumps(side, indent=2) + "\n", encoding="utf-8",
+                                    newline="\n")
     return manifest
 
 

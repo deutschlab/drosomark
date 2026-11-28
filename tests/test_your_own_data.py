@@ -8,6 +8,7 @@ would pass it, and make one mark or one decision.
 """
 from __future__ import annotations
 
+import os
 import re
 import shlex
 import shutil
@@ -478,7 +479,7 @@ def e_two_files(tmp, capsys):
 
 def e_convention(tmp, capsys):
     p = _project(Path("my_project"))
-    (p / "convention.md").write_text("# Marking rules\n")
+    (p / "convention.md").write_text("# Marking rules\n", newline="\n")
     cfg = _merge(yaml.safe_load((p / "config.yaml").read_text()),
                  {"convention": {"path": "convention.md"}})
     (p / "config.yaml").write_text(yaml.safe_dump(cfg))
@@ -549,7 +550,10 @@ def test_every_quoted_error_and_output_is_what_the_tool_prints(which, tmp_path, 
                                                                 capsys):
     monkeypatch.chdir(tmp_path)
     real = PRODUCERS[which](tmp_path, capsys)
-    assert matches(quoted()[which], real), f"\nguide: {quoted()[which]}\ntool:  {real}"
+    shown = quoted()[which]
+    if os.sep == "\\":     # the guide writes paths with /, Windows prints them with \\
+        shown, real = shown.replace("\\", "/"), real.replace("\\", "/")
+    assert matches(shown, real), f"\nguide: {shown}\ntool:  {real}"
 
 
 def test_the_matcher_needs_every_fixed_part():

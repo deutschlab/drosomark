@@ -776,7 +776,9 @@ def test_a_refused_replace_leaves_no_temporary_file(tmp_path, monkeypatch):
     def busy(a, b):
         raise PermissionError("in use")
     monkeypatch.setattr(_io.os, "replace", busy)
-    with pytest.raises(PermissionError, match="in use"):
+    monkeypatch.setattr(_io, "REPLACE_WAIT_S", 0.0)
+    # On Windows the refusal is reworded to say which file to close.
+    with pytest.raises(PermissionError, match="in use|another program has it open"):
         _io.atomic_text("x\n", tmp_path / "decisions.csv")
     assert list(tmp_path.iterdir()) == []
 

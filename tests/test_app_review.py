@@ -11,6 +11,7 @@ import json
 import re
 import shutil
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -1475,10 +1476,13 @@ def test_a_double_press_of_a_verdict_keeps_it_asking_so_the_next_press_saves_it(
     at.sidebar.radio(key="stratum").set_value("absent:sine").run()
     button = f"v_missed_sine_{sk(KEY_PULSE, AUDIT_SEED)}"
     at.button(key=button).click().run()
+    # Pin the first press to the far side of "now", so the second lands inside the gap however
+    # slowly the runner draws the page; then move it back past the gap for the third.
+    at.session_state["_last_verdict_at"] = datetime.now(UTC) + timedelta(seconds=60)
     at.button(key=button).click().run()
     assert not (root / "review" / "audit.csv").exists()
     assert at.button(key=button).label == "Sure? missed sine", "the double press disarmed it"
-    time.sleep(gap + 0.05)
+    at.session_state["_last_verdict_at"] = datetime.now(UTC) - timedelta(seconds=60)
     ok(at.button(key=button).click().run())
     assert verdicts(root)["verdict"].tolist() == ["missed_sine"]
 

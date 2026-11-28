@@ -130,6 +130,7 @@ def test_a_bad_pattern_is_refused_even_with_no_convention_file(tmp_path):
 
 def test_a_convention_path_under_the_home_folder_is_expanded(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))   # Windows reads this one
     cfg_file = tmp_path / "p.yaml"
     cfg_file.write_text("convention: {path: ~/rules.md}\n", encoding="utf-8")
     path, _ = configured_convention(load_config(cfg_file))

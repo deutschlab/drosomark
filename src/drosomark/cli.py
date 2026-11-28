@@ -207,7 +207,7 @@ def clip_files(project: Path, folder: Path | None = None) -> dict[str, Path]:
         out[key] = f
     clash = case_clash(out)
     if clash:
-        a, b = out[clash[0]], out[clash[1]]
+        a, b = sorted((out[clash[0]], out[clash[1]]), key=lambda f: f.name)
         raise Refused(f"clips {a.name} and {b.name} have keys that differ only in case. On macOS "
                       "and Windows their marks files are one file, so one clip's marks would "
                       "overwrite the other's. Rename one of them.")

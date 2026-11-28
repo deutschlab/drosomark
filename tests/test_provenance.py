@@ -20,12 +20,12 @@ HAS_GIT = shutil.which("git") is not None
 def fake_package(tmp_path, name="pkg"):
     root = tmp_path / name
     (root / "sub" / "__pycache__").mkdir(parents=True)
-    (root / "__init__.py").write_text("x = 1\n")
-    (root / "sub" / "mod.py").write_text("y = 2\n")
-    (root / "default.yaml").write_text("a: 1\n")
+    (root / "__init__.py").write_text("x = 1\n", newline="\n")
+    (root / "sub" / "mod.py").write_text("y = 2\n", newline="\n")
+    (root / "default.yaml").write_text("a: 1\n", newline="\n")
     (root / "sub" / "__pycache__" / "mod.cpython-312.pyc").write_bytes(b"\x00")
-    (root / "sub" / "__pycache__" / "stale.py").write_text("z = 3\n")
-    (root / "README.txt").write_text("not code\n")
+    (root / "sub" / "__pycache__" / "stale.py").write_text("z = 3\n", newline="\n")
+    (root / "README.txt").write_text("not code\n", newline="\n")
     return root
 
 
@@ -95,7 +95,7 @@ def test_an_edited_file_is_refused_and_named(tmp_path):
     root = fake_package(tmp_path)
     m = pin(tmp_path, root)
     assert prov.check_pinned_tool(m, root) is not None
-    (root / "sub" / "mod.py").write_text("y = 3\n")
+    (root / "sub" / "mod.py").write_text("y = 3\n", newline="\n")
     with pytest.raises(prov.ToolMismatch, match="1 file\\(s\\) differ \\(pkg/sub/mod.py\\)"):
         prov.check_pinned_tool(m, root)
 
@@ -106,7 +106,7 @@ def test_a_removed_and_an_added_file_are_both_refused(tmp_path):
     (root / "default.yaml").unlink()
     with pytest.raises(prov.ToolMismatch, match="not installed \\(pkg/default.yaml\\)"):
         prov.check_pinned_tool(m, root)
-    (root / "default.yaml").write_text("a: 1\n")
+    (root / "default.yaml").write_text("a: 1\n", newline="\n")
     (root / "sub" / "new.py").write_text("")
     with pytest.raises(prov.ToolMismatch, match="not pinned \\(pkg/sub/new.py\\)"):
         prov.check_pinned_tool(m, root)
