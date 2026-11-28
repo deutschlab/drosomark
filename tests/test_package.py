@@ -87,7 +87,7 @@ def test_git_reads_the_attributes_the_same_way():
     assert ("scripts/launch_mark.bat", "eol", "crlf") in got
 
 
-def test_ci_runs_every_python_the_package_claims_on_three_systems_with_read_only_access():
+def test_ci_runs_every_python_the_package_claims_on_linux_and_windows_with_read_only_access():
     import yaml
 
     flow = yaml.safe_load((REPO / ".github" / "workflows" / "tests.yml").read_text(
@@ -101,13 +101,12 @@ def test_ci_runs_every_python_the_package_claims_on_three_systems_with_read_only
     assert sorted(matrix["python"]) == claimed
     assert min(claimed, key=lambda v: tuple(map(int, v.split(".")))) == \
         meta["requires-python"].removeprefix(">=")
-    assert set(matrix["os"]) == {"ubuntu-latest", "macos-latest", "windows-latest"}
+    assert set(matrix["os"]) == {"ubuntu-latest", "windows-latest"}
     legs = {(o, v) for o in matrix["os"] for v in matrix["python"]} - {
         (e["os"], e["python"]) for e in matrix.get("exclude", [])}
     newest = max(claimed, key=lambda v: tuple(map(int, v.split("."))))
-    # Every claimed Python on Linux and macOS; Windows on the newest one.
+    # Every claimed Python on Linux; Windows on the newest one.
     assert {v for o, v in legs if o == "ubuntu-latest"} == set(claimed)
-    assert {v for o, v in legs if o == "macos-latest"} == set(claimed)
     assert {v for o, v in legs if o == "windows-latest"} == {newest}
     uses = [s["uses"] for s in job["steps"] if "uses" in s]
     # Each action is taken at a major-version tag.

@@ -12,7 +12,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # No macOS: a private repo's macOS minutes count ten times, and the suite is run on macOS
+        # before each commit. Linux covers POSIX behaviour; Windows covers paths and line endings.
+        os: [ubuntu-latest, windows-latest]
         python: ["3.11", "3.12", "3.13"]
         # Windows runs the newest Python only: its jobs take about twice as long, and what differs
         # there is the file system, not the Python version.
