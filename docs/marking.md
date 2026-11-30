@@ -31,6 +31,8 @@ Nothing in a practice set is ever sent back.
   interval band for an interval class. Move view shows the raw trace. The spectrogram leaves a
   few milliseconds blank at each end of the clip, where its window does not fit, and its caption
   says how many.
+- **The playhead** is a red line on the view, the strip and the survey that follows the audio
+  you last played, so you can see which sound you are hearing (`display.playhead`).
 - **The status line** above the view always says what your next click will do.
 
 ## Marking

@@ -277,6 +277,7 @@ Display settings are in seconds and Hz, so they mean the same at any sample rate
 | `display.spectrogram.colour_reference` | `clip_median` | clip_median: one scale for the whole panel. row_floor: each frequency row is first taken relative to its own row_floor_percentile, so a bout on a steady line (a mains harmonic) lifts its row instead of sitting in a band already at the top of the scale. A sound in a row for more of the clip than that percentile leaves (about 90 % at 10) sets the row's floor itself, so it reads near black there. |
 | `display.spectrogram.row_floor_percentile` | `10.0` |  |
 | `display.max_chart_cells` | `8000` | a spectrogram view with more cells has its columns max-pooled until it fits: each drawn column is the loudest |
+| `display.playhead` | `true` | a red line on the view and the survey (and the marking app's strip) that follows the audio player last started |
 | `display.chart_width_px` | `null` | null: the charts fill the page's width; a number fixes it in pixels |
 | `display.view_height_px` | `125` | the height of the view |
 | `display.spectrogram_height_px` | `55` | each spectrogram panel under the view |

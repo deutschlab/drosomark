@@ -44,6 +44,8 @@ LABEL_COLOUR = "#333333"      # text drawn inside a chart
 AXIS_FONT_PX = 12             # the smallest text in a chart
 SPECTROGRAM_SCHEME = "magma"
 FOCUS_COLOUR = "#0072b2"      # the focus ring: 5.2:1 on white and 3.6:1 on the dark theme
+PLAYHEAD = "playhead"         # the chart param the playhead line reads
+PLAYHEAD_COLOUR = "#d62728"   # the playhead line
 Y_AXIS_PX = 44                # the y-axis labels of every chart, so stacked panels line up
 # Compact, so the marking view and its status line fit a 1366 x 657 window. Page text takes the
 # theme's colour; only backgrounds are tinted, with a see-through grey that works on light and
@@ -74,7 +76,9 @@ CSS = ("<style>[data-testid='stMainBlockContainer'], .block-container "
        " [data-testid='stSidebar'] [data-testid='stVerticalBlock'] {gap: 0.45rem;}"
        " .clarity {text-align: center; font-size: 1rem; margin-top: -0.45rem; line-height: 1.2;}"
        " .status {padding: 0.25rem 0.6rem; margin: 0; background: rgba(128, 128, 128, 0.12);"
-       " font-size: 0.95rem;}</style>")
+       " font-size: 0.95rem;}"
+       # The playhead's number box is moved by the page script, never by hand.
+       f" .vega-bindings:has(input[name='{PLAYHEAD}']) {{display: none;}}</style>")
 # Keys pause while a box, tick or choice has focus. A tick or a choice gives the focus back to
 # the page once it has changed, so the keys work again without a click; a number box keeps it.
 # Streamlit lets a shortcut with Alt through while a text box has focus, so such a key is
@@ -114,6 +118,48 @@ FOCUS_SCRIPT = """<script>
   }, true);
 })();
 </script>"""
+
+# The playhead. Streamlit does not report a player's position to Python, so the browser moves
+# the line: each chart that draws it holds a `playhead` param bound to a hidden number box, and
+# this script writes the clip time of the last player started into every such box. The chart
+# places the line on its own x scale, so it lines up with the trace at any width.
+PLAYHEAD_SCRIPT = """<script>
+(() => {
+  const w = window.parent && window.parent.document ? window.parent : window;
+  w.__drosomarkPlayers = __PLAYERS__;
+  if (w.__drosomarkPlayhead) { return; }
+  w.__drosomarkPlayhead = true;
+  const d = w.document;
+  let active = null;
+  const pick = (e) => { if (e.target && e.target.tagName === "AUDIO") { active = e.target; } };
+  d.addEventListener("play", pick, true);
+  d.addEventListener("seeking", pick, true);
+  const offset = (au) => {
+    for (const [key, s] of Object.entries(w.__drosomarkPlayers)) {
+      const box = d.querySelector(".st-key-" + key);
+      if (box && box.contains(au)) { return s; }
+    }
+    return null;
+  };
+  const tick = () => {
+    let t = -1;
+    if (active && active.isConnected && !active.ended
+        && (!active.paused || active.currentTime > 0)) {
+      const s = offset(active);
+      if (s !== null) { t = s + active.currentTime; }
+    }
+    const v = String(t);
+    d.querySelectorAll(".vega-bindings input[name='__NAME__']").forEach((box) => {
+      if (box.value !== v) {
+        box.value = v;
+        box.dispatchEvent(new Event("input", {bubbles: true}));
+      }
+    });
+    w.requestAnimationFrame(tick);
+  };
+  w.requestAnimationFrame(tick);
+})();
+</script>""".replace("__NAME__", PLAYHEAD)
 
 
 # --------------------------------------------------------------------------------- messages
@@ -230,6 +276,30 @@ def y_axis(title: str | None, **kw) -> alt.Axis:
 def audio_player(data: bytes, label: str) -> None:
     """An audio player; `label` names it for a screen reader."""
     st.audio(data, format="audio/wav", alt=label)
+
+
+def tracked_player(data: bytes, label: str, key: str, start_s: float) -> None:
+    """An audio player whose position the playhead follows. `start_s` is the clip time of the
+    audio's first sample. Call `playhead_script` once per run with every such player."""
+    with st.container(key=key):
+        audio_player(data, label)
+
+
+def playhead_script(players: dict[str, float]) -> None:
+    """The script that moves the playhead, given each tracked player's key and `start_s`."""
+    st.html(PLAYHEAD_SCRIPT.replace("__PLAYERS__", json.dumps(players)),
+            unsafe_allow_javascript=True, width="content")
+
+
+def playhead_layer(xs: alt.Scale, yr: tuple[float, float]) -> alt.Chart:
+    """A vertical line at the playhead's clip time, hidden while no player has a position."""
+    p = alt.param(name=PLAYHEAD, value=-1.0, bind=alt.binding(input="number", name=PLAYHEAD))
+    return (alt.Chart(alt.Data(values=[{}]))
+            .transform_calculate(t=PLAYHEAD)
+            .transform_filter(f"{PLAYHEAD} >= 0")
+            .mark_rule(color=PLAYHEAD_COLOUR, strokeWidth=2, clip=True, tooltip=False)
+            .encode(x=alt.X("t:Q", scale=xs), y=alt.datum(yr[0]), y2=alt.datum(yr[1]))
+            .add_params(p))
 
 
 def key_table(rows: list[tuple[str, str]]) -> str:

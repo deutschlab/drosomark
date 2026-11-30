@@ -126,6 +126,7 @@ def test_an_unknown_class_names_the_ones_that_exist():
     ("audit: {blind_columns: genotype}\n", "blind_columns"),
     ("audit: {blind_columns: [genotype, '']}\n", "blind_columns"),
     ("display: {pad_s: 0}\n", "pad_s"),
+    ("display: {playhead: 'yes'}\n", "display.playhead must be true or false"),
     ("display: {axis_ticks_hz: []}\n", "axis_ticks_hz"),
     ("display: {spectrogram: {point: {overlap_frac: 1.0}}}\n", "overlap_frac"),
     ("display: {spectrogram: {interval: {fmin_hz: 300}}}\n", "low < high"),

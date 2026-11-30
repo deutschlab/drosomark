@@ -39,7 +39,8 @@ recordings that no training clip comes from, or from other rigs or days when ses
 their acoustics.
 
 The sidebar switches between two modes: <samp>Review pile</samp>, where you decide clips, and
-<samp>Spot-check</samp>, where you check them again.
+<samp>Spot-check</samp>, where you check them again. In both, a red line on the view and the
+survey follows the audio you last played (`display.playhead`).
 
 ## Fixing the marks
 

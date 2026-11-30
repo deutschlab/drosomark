@@ -1263,6 +1263,8 @@ def _view(setup: Setup, c: Clip, editor: dict, lo: int, hi: int, channel: int, m
         wave += _layers(setup.schema, editor["work"], editor["props"], lo, hi, c.fs,
                         editor["pending"], ymax * 0.98)
     clicking = editable and mode != MOVE
+    if cfg_d["playhead"]:
+        wave.append(_ui.playhead_layer(xs, (-ymax, ymax)))
     wave.append(_click_layer("pick_w", lo, hi, c.fs, xs, (-ymax, ymax)) if clicking
                 else _ui.nav_layer(lo, hi, c.fs, xs, (-ymax, ymax), c.d.survey_columns))
     panels = [("wave", alt.layer(*wave).properties(
@@ -1488,6 +1490,8 @@ def _survey(setup: Setup, c: Clip, editor: dict, lo: int, hi: int, channel: int,
                                                   work.intervals[cls.name]], columns=["a", "b"]))
                           .mark_rect(color=cls.colour, opacity=0.6)
                           .encode(x=alt.X("a:Q", scale=xs), x2="b:Q", **tick))
+    if setup.cfg["display"]["playhead"]:
+        layers.append(_ui.playhead_layer(xs, yr))
     layers.append(_ui.nav_layer(0, n, fs, xs, yr, d.survey_columns))
     key = f"survey_{c.sk}_{st.session_state.get('epoch', 0)}"
     _ui.draw_chart(alt.layer(*layers).properties(height=int(setup.cfg["display"]["survey_height_px"])),
@@ -1501,17 +1505,20 @@ def _survey(setup: Setup, c: Clip, editor: dict, lo: int, hi: int, channel: int,
                + "is where the view is. Click anywhere to move the view there.")
 
 
-def _audio(c: Clip, lo: int, hi: int, channel: int) -> None:
+def _audio(setup: Setup, c: Clip, lo: int, hi: int, channel: int) -> None:
     a0, a1 = context_bounds(lo, hi, c.n, c.d.audio_context_len)
     au = st.columns(2)
     around = f"around this view ({(a1 - a0) / c.fs:.2f} s), {c.names[channel]}"
     au[0].caption(f"Listen: {around}")
     with au[0]:
-        _ui.audio_player(_ui.audio(c.ref, c.d, channel, a0, a1), f"Audio {around}")
+        _ui.tracked_player(_ui.audio(c.ref, c.d, channel, a0, a1), f"Audio {around}",
+                           "audio_view", a0 / c.fs)
     au[1].caption(f"Listen: the whole clip, {c.names[channel]}")
     with au[1]:
-        _ui.audio_player(_ui.audio(c.ref, c.d, channel, 0, c.n),
-                         f"Audio of the whole clip, {c.names[channel]}")
+        _ui.tracked_player(_ui.audio(c.ref, c.d, channel, 0, c.n),
+                           f"Audio of the whole clip, {c.names[channel]}", "audio_clip", 0.0)
+    if setup.cfg["display"]["playhead"]:
+        _ui.playhead_script({"audio_view": a0 / c.fs, "audio_clip": 0.0})
 
 
 def _channel_picker(setup: Setup, c: Clip, lo: int, hi: int, default: int, mode: str) -> int:
@@ -1884,7 +1891,7 @@ def _pile(setup: Setup, rs: ReviewState) -> None:
     _decision_row(setup, c, editor, live, decided, swept, seen_id, own_id)
     _envelope_panel(setup, c, editor, lo, hi, channel)
     _pointer_panel(setup, c, editor, channel)
-    _audio(c, lo, hi, channel)
+    _audio(setup, c, lo, hi, channel)
     _survey(setup, c, editor, lo, hi, channel, True)
     _marks_list(setup, c, editor, f"centre_{c.sk}", decided is None)
     _write_url(PILE, i, c, setup)
@@ -2351,7 +2358,7 @@ def _spot(setup: Setup, rs: ReviewState) -> None:
     if not blind_first and key not in checked:
         _verdict_notes(setup, key, look or "")
     _envelope_panel(setup, c, editor, lo, hi, channel, not blind_first)
-    _audio(c, lo, hi, channel)
+    _audio(setup, c, lo, hi, channel)
     _survey(setup, c, editor, lo, hi, channel, not blind_first)
     below()
     _write_url(SPOT, i, c, setup)

@@ -74,6 +74,8 @@ display:
     row_floor_percentile: 10.0
   max_chart_cells: 8000           # a spectrogram view with more cells has its columns
                                   # max-pooled until it fits: each drawn column is the loudest
+  playhead: true                  # a red line on the view and the survey (and the marking app's
+                                  # strip) that follows the audio player last started
   chart_width_px: null            # null: the charts fill the page's width; a number fixes it in pixels
   view_height_px: 125             # the height of the view
   spectrogram_height_px: 55       # each spectrogram panel under the view

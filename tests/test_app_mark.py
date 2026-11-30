@@ -20,11 +20,12 @@ import yaml
 pytest.importorskip("streamlit")
 from streamlit.testing.v1 import AppTest  # noqa: E402
 
-from drosomark.apps import mark  # noqa: E402
+from drosomark.apps import _ui, mark  # noqa: E402
 from drosomark.config import load_config  # noqa: E402
 from drosomark.display import (  # noqa: E402
     band_filter,
     band_pass,
+    context_bounds,
     coverage,
     resolve_display,
     robust_sigma,
@@ -1436,7 +1437,7 @@ def test_while_marking_an_interval_the_strip_is_longer_with_the_interval_spectro
     params = [p["name"] for p in spec.get("params", [])]
     params += [p["name"] for pnl in (wave, panel) for lay in pnl["layer"]
                for p in lay.get("params", [])]
-    assert sorted(params) == ["goto", "goto_s"], params
+    assert sorted(params) == sorted(["goto", "goto_s", _ui.PLAYHEAD]), params
 
 
 def test_a_started_interval_is_shaded_on_the_strip_up_to_the_view(tmp_path):
@@ -1834,3 +1835,43 @@ def test_a_sign_off_passes_the_marks_the_screen_read_to_the_ledger(tmp_path, mon
     fp = mk.fingerprint(marks_file(root))
     assert fp is not None and seen["expected_sha256"] == {KEY_A: fp}
     assert seen["clip_sha256"](KEY_A) == read_ledger(root).iloc[-1]["clip_sha256"]
+
+
+# =============================================================== the playhead
+
+def _playhead_params(spec: dict) -> list[dict]:
+    return [p for p in spec.get("params", []) if p.get("name") == _ui.PLAYHEAD]
+
+
+def _player_offsets(at: AppTest) -> dict | None:
+    for e in at.get("html"):
+        m = re.search(r"__drosomarkPlayers = (\{.*?\});", e.proto.body)
+        if m:
+            return json.loads(m.group(1))
+    return None
+
+
+def test_the_playhead_is_on_the_view_strip_and_survey_and_follows_the_view_players_start(
+        tmp_path):
+    at = ok(full_app(make_project(tmp_path)).run())
+    at.button(key="mode_P").click().run()
+    for prefix in ("mark_", "strip_key", "survey_key"):
+        params = _playhead_params(_chart_spec(ok(at), prefix))
+        assert len(params) == 1 and params[0]["bind"]["input"] == "number", prefix
+        assert params[0]["value"] < 0, "hidden until a player has a position"
+    offsets = _player_offsets(at)
+    assert offsets is not None and offsets["audio_clip"] == 0.0
+    d0, d1 = _chart_spec(at, "mark_")["layer"][0]["encoding"]["x"]["scale"]["domain"]
+    lo, hi = round(d0 * FS + 0.5), round(d1 * FS + 0.5)
+    a0, _ = context_bounds(lo, hi, N, resolve_display(CFG, FS).audio_context_len)
+    assert 0 < a0 < lo, "premise: the view player starts inside the clip, before the view"
+    assert offsets["audio_view"] == a0 / FS
+
+
+def test_the_playhead_is_left_out_when_display_playhead_is_off(tmp_path):
+    root = make_project(tmp_path, settings={"display": {"playhead": False}})
+    at = ok(full_app(root).run())
+    at.button(key="mode_P").click().run()
+    for prefix in ("mark_", "strip_key", "survey_key"):
+        assert not _playhead_params(_chart_spec(ok(at), prefix)), prefix
+    assert _player_offsets(at) is None

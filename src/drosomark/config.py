@@ -140,6 +140,8 @@ def _validate_app(raw: dict[str, Any]) -> None:
               "survey_height_px", "context_strip_height_px"):
         if not (_whole(d[k]) and d[k] > 0):
             raise ValueError(f"display.{k} must be a positive whole number, got {d[k]!r}")
+    if not isinstance(d["playhead"], bool):
+        raise ValueError(f"display.playhead must be true or false, got {d['playhead']!r}")
     w = d["chart_width_px"]
     if w is not None and not (_whole(w) and w > 0):
         raise ValueError("display.chart_width_px must be null (the page's width) or a positive "

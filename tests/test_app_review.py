@@ -35,6 +35,7 @@ from drosomark.apps import _ui  # noqa: E402
 from drosomark.apps import review as rv  # noqa: E402
 from drosomark.apps.mark import LABEL_MAX, TOOLBAR_ROW_MAX  # noqa: E402
 from drosomark.config import load_config  # noqa: E402
+from drosomark.display import context_bounds, resolve_display  # noqa: E402
 from drosomark.protocol.review.candidates import (  # noqa: E402
     keys_matching,
     screen_key,
@@ -1637,3 +1638,61 @@ def test_the_review_marks_list_buttons_name_their_mark(tmp_path):
     when = f"{TIMES[0]:.4f} s"
     got = {b.label for b in at.button if str(b.key).startswith(("go_", "rm_"))}
     assert {f"go to {when}", f"remove {when}"} <= got, sorted(got)[:6]
+
+
+# =============================================================== the playhead
+
+def _spec(at: AppTest, prefix: str) -> dict:
+    return json.loads(next(e for e in at.get("vega_lite_chart")
+                           if str(e.key).startswith(prefix)).proto.spec)
+
+
+def _playhead_params(spec: dict) -> list[dict]:
+    return [p for p in spec.get("params", []) if p.get("name") == _ui.PLAYHEAD]
+
+
+def _player_offsets(at: AppTest) -> dict | None:
+    for e in at.get("html"):
+        m = re.search(r"__drosomarkPlayers = (\{.*?\});", e.proto.body)
+        if m:
+            return json.loads(m.group(1))
+    return None
+
+
+def _x_domain(spec: dict) -> list[float]:
+    return next(lay["encoding"]["x"]["scale"]["domain"] for lay in spec["layer"]
+                if "scale" in lay.get("encoding", {}).get("x", {}))
+
+
+def test_the_playhead_is_on_the_view_and_survey_of_both_screens(tmp_path):
+    root = make_project(tmp_path, settings={"review": {"min_decision_gap_s": 1.0}})
+    at = app(root)
+    at.query_params.update({"mode": "pile", "clip": "1", "span": "0.5", "t": "1.25"})
+    ok(at.run())
+    for prefix in ("nav_", "survey_"):
+        params = _playhead_params(_spec(at, prefix))
+        assert len(params) == 1 and params[0]["value"] < 0, prefix
+    offsets = _player_offsets(at)
+    assert offsets is not None and offsets["audio_clip"] == 0.0
+    d0, d1 = _x_domain(_spec(at, "nav_"))
+    lo, hi = round(d0 * FS + 0.5), round(d1 * FS + 0.5)
+    n = round(_x_domain(_spec(at, "survey_"))[1] * FS + 0.5)     # the survey spans the clip
+    a0, _ = context_bounds(lo, hi, n,
+                           resolve_display(load_config(root / "config.yaml"), FS).audio_context_len)
+    assert 0 < a0 < lo, "premise: the view player starts inside the clip, before the view"
+    assert offsets["audio_view"] == a0 / FS
+    at = _accept_both(at, wait=1.0)
+    time.sleep(1.0)
+    at.sidebar.radio(key="mode_select").set_value("spot").run()
+    ok(at)
+    for prefix in ("nav_", "survey_"):
+        assert len(_playhead_params(_spec(at, prefix))) == 1, f"spot-check {prefix}"
+    assert _player_offsets(at) is not None
+
+
+def test_the_review_app_leaves_the_playhead_out_when_display_playhead_is_off(tmp_path):
+    root = make_project(tmp_path, settings={"display": {"playhead": False}})
+    at = ok(app(root).run())
+    for prefix in ("nav_", "survey_"):
+        assert not _playhead_params(_spec(at, prefix)), prefix
+    assert _player_offsets(at) is None

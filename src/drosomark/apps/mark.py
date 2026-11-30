@@ -940,6 +940,8 @@ def _survey(setup: Setup, c: Clip, lo: int, hi: int, marks: mk.Marks, channel: i
                                                   marks.intervals[cls.name]], columns=["a", "b"]))
                           .mark_rect(color=cls.colour, opacity=0.6)
                           .encode(x=alt.X("a:Q", scale=xs), x2="b:Q", **tick))
+    if setup.cfg["display"]["playhead"]:
+        layers.append(_ui.playhead_layer(xs, yr))
     layers.append(_ui.nav_layer(0, n, fs, xs, yr, d.survey_columns))
     _nav_chart(alt.layer(*layers).properties(height=int(setup.cfg["display"]["survey_height_px"])),
                "survey_key", width="stretch")
@@ -978,8 +980,10 @@ def _strip(setup: Setup, c: Clip, shown: np.ndarray, lo: int, hi: int, channel: 
     h = int(setup.cfg["display"]["context_strip_height_px"])
     if interval and d.interval is not None:
         h = h * 2 // 3       # two panels in the height of one, so the view stays on screen
-    layers = [trace, box, *_own_marks(setup.schema, marks, a, b, fs, pending, upto=centre),
-              _ui.nav_layer(a, b, fs, xs, (-ymax, ymax), d.survey_columns)]
+    layers = [trace, box, *_own_marks(setup.schema, marks, a, b, fs, pending, upto=centre)]
+    if setup.cfg["display"]["playhead"]:
+        layers.append(_ui.playhead_layer(xs, (-ymax, ymax)))
+    layers.append(_ui.nav_layer(a, b, fs, xs, (-ymax, ymax), d.survey_columns))
     chart = alt.layer(*layers).properties(**_ui.sized(setup.cfg, h))
     with st.container(gap=None):
         _nav_chart(chart, "strip_key", width=_ui.draw_width(setup.cfg),
@@ -1043,6 +1047,8 @@ def _view(setup: Setup, c: Clip, shown: np.ndarray, lo: int, hi: int, channel: i
                 alt.Chart(sel).mark_rule(color=_ui.TRACE_COLOUR).encode(**enc, y2="hi:Q"))
     pending = st.session_state.get(_pending_key(c.key))
     wave += _own_marks(setup.schema, marks, lo, hi, fs, pending)
+    if cfg_d["playhead"]:
+        wave.append(_ui.playhead_layer(xs, (-ymax, ymax)))
     wave.append(_click_layer("pick_w", lo, hi, fs, xs, (-ymax, ymax)) if marking
                 else _ui.nav_layer(lo, hi, fs, xs, (-ymax, ymax), d.survey_columns))
     panels = [("wave", alt.layer(*wave).properties(
@@ -1949,11 +1955,14 @@ def _page(setup: Setup, message: tuple[str, str] | None) -> None:
     around = f"around this view ({(a1 - a0) / c.fs:.2f} s), {c.names[channel]}"
     au[0].caption(f"Listen: {around}")
     with au[0]:
-        _ui.audio_player(_ui.audio(c.ref, c.d, channel, a0, a1), f"Audio {around}")
+        _ui.tracked_player(_ui.audio(c.ref, c.d, channel, a0, a1), f"Audio {around}",
+                           "audio_view", a0 / c.fs)
     au[1].caption(f"Listen: the whole clip, {c.names[channel]}")
     with au[1]:
-        _ui.audio_player(_ui.audio(c.ref, c.d, channel, 0, c.n),
-                         f"Audio of the whole clip, {c.names[channel]}")
+        _ui.tracked_player(_ui.audio(c.ref, c.d, channel, 0, c.n),
+                           f"Audio of the whole clip, {c.names[channel]}", "audio_clip", 0.0)
+    if setup.cfg["display"]["playhead"]:
+        _ui.playhead_script({"audio_view": a0 / c.fs, "audio_clip": 0.0})
     _survey(setup, c, lo, hi, marks, channel)
     _marks_editor(setup, c, marks, lo, hi, ck, locked)
     _notes(setup, c, lo / c.fs, hi / c.fs)
